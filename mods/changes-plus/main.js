@@ -1,4 +1,4 @@
-// Modified by the herdr-plus authors from Herdr's shipped `changes` mod (Herdr 0.1.18, Apache-2.0; see LICENSES/ and NOTICE.md).
+// Modified by the herdr-panels-plus authors from Herdr's shipped `changes` mod (Herdr 0.1.18, Apache-2.0; see LICENSES/ and NOTICE.md).
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking } from "herdr";

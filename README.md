@@ -1,4 +1,4 @@
-# herdr-plus
+# herdr-panels-plus
 
 A layout for the [Herdr](https://herdr.dev) desktop app: Herdr's own `main` window plus
 
@@ -14,7 +14,7 @@ See [RECIPE.md](RECIPE.md) for exactly what it shows, how it works and its limit
 
 ## Install
 
-Ask your agent in Herdr: `add herdr.dev/layouts/oselcukk/herdr-plus` (or give it this repo's URL).
+Ask your agent in Herdr: `add herdr.dev/layouts/oselcukk/herdr-panels-plus` (or give it this repo's URL).
 
 By hand: copy `layouts/main-plus.json` into `~/.config/herdr-app/layouts/` and the three folders
 in `mods/` into `~/.config/herdr-app/mods/` (rename them if those names are taken), then:

@@ -1,4 +1,4 @@
-// Modified by the herdr-plus authors from Herdr's shipped `files` mod (Herdr 0.1.18, Apache-2.0; see LICENSES/ and NOTICE.md).
+// Modified by the herdr-panels-plus authors from Herdr's shipped `files` mod (Herdr 0.1.18, Apache-2.0; see LICENSES/ and NOTICE.md).
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";

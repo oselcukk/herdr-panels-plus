@@ -1,4 +1,4 @@
-// Modified by the herdr-plus authors from Herdr's shipped `agents` mod (Herdr 0.1.18, Apache-2.0; see LICENSES/ and NOTICE.md).
+// Modified by the herdr-panels-plus authors from Herdr's shipped `agents` mod (Herdr 0.1.18, Apache-2.0; see LICENSES/ and NOTICE.md).
 // Agents in grouped or priority views; parents take their most urgent sub-agent's place.
 
 import { View, div, image, svg } from "gpui-kit";
