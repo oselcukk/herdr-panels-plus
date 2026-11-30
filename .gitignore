@@ -1,0 +1,11 @@
+# Written by Herdr / gpui-shell when a mod is loaded or checked; not part of the mods.
+gpui-kit.d.ts
+jsconfig.json
+# Mod state and caches, if a home folder is ever copied here.
+data/
+.state/
+shared.json
+*.corrupt-*
+# Editors and OS
+.DS_Store
+*.swp
