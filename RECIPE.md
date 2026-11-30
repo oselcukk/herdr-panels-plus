@@ -1,4 +1,4 @@
-# Herdr Plus
+# Herdr Panels Plus
 
 Herdr's own `main` window, with two additions. The **Agents** list in the left sidebar also shows
 what your agents start behind the scenes: Claude Code sub-agents (the Agent tool), Codex and
@@ -8,7 +8,7 @@ plus the model next to every agent. The **Files** and **Changes** panels on the 
 git repository the focused agent is really working in, not only the folder its terminal opened in,
 with a small **Launch** / **Project** tab strip to switch between the two.
 
-![Herdr Plus](preview.png)
+![Herdr Panels Plus](preview.png)
 
 ## What you see
 
