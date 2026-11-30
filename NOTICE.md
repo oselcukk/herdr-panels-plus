@@ -17,3 +17,6 @@ the two chevrons derive from Feather (MIT, [`LICENSES/Feather-MIT.txt`](LICENSES
 `changes.svg` comes from the shipped `changes` mod.
 
 "Herdr" is the name of the upstream project; this repository is not affiliated with or endorsed by it.
+
+The right-click menu in `files-plus` (`actions.js`, `menu.js`) adapts parts of linziyanleo's Files Plus mod
+(MIT, Copyright (c) 2026 方壶 (linziyanleo)); the license text is in [`mods/files-plus/THIRD_PARTY.md`](mods/files-plus/THIRD_PARTY.md).

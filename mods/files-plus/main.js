@@ -1,10 +1,14 @@
 // Modified by the herdr-panels-plus authors from Herdr's shipped `files` mod (Herdr 0.1.18, Apache-2.0; see LICENSES/ and NOTICE.md).
-// A lazy file browser for the focused pane's folder, with bounded read-only previews.
+// A lazy file browser for the focused pane's folder, with bounded read-only previews and a right-click
+// menu (send to agent, copy path, new file/folder, rename, delete to the Trash).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking, props } from "herdr";
 // files-plus/changes-plus: the folder is the focused agent's project or where it opened (tabs).
 import { view, tabBar, startDetector } from "./project.js";
+// The right-click menu and its dialogs are copies of this mod too (props.role).
+import { bus, captureTerminal, relative } from "./actions.js";
+import { openMenu, initOverlay, renderOverlay, closeOverlayView } from "./menu.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -91,7 +95,9 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
-    this.saved = new Map();
+    const p = props() ?? {};
+    if (p.role) { initOverlay(this, p, cx); return; }
+    this.saved = new Map(); this.dirtySeen = Date.now();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.refresh(cx);
     // A check runs init() for real: start the poll timer and the project detector only in a live window.
@@ -100,7 +106,31 @@ export default class Files extends View {
     startDetector(cx);
   }
 
+  close() { if (this.role) closeOverlayView(this); }
+
+  // A menu action changed files: reload, open the folder that got a new item, close one that went away.
+  fromMenu() {
+    const b = bus(), context = this.context;
+    if (!context || b.dirty <= this.dirtySeen) return false;
+    this.dirtySeen = b.dirty;
+    if (b.gone) {
+      const gone = relative(this.root, b.gone);
+      if (gone && gone !== ".") for (const folder of [...this.folders]) if (folder === gone || folder.startsWith(gone + "/")) {
+        this.folders.delete(folder); this.entries.delete(folder);
+      }
+    }
+    const open = b.open ? relative(this.root, b.open) : null;
+    if (open && open !== ".") {
+      const parts = open.split("/");
+      for (let i = 1; i <= parts.length; i++) this.folders.add(parts.slice(0, i).join("/"));
+    }
+    context.catchUp = true;
+    return true;
+  }
+
   refreshIfDue(cx) {
+    // The person just acted in a menu: list again now, even while another window has the focus.
+    if (this.fromMenu() && !this.loading) { this.refresh(cx); return; }
     const active = window()?.active !== false, context = this.context;
     const refocused = active && this.windowActive === false;
     this.windowActive = active;
@@ -183,9 +213,12 @@ export default class Files extends View {
       try {
         this.watch(cwd, context, cx);
         const dirtyAtListing = context.dirtyAt;
-        for (const path of ["", ...this.folders]) {
+        await this.loadFolder("", context);
+        for (const path of this.folders) {
           if (!this.current(context)) return;
-          await this.loadFolder(path, context);
+          // A folder that went away (renamed, deleted) just closes.
+          try { await this.loadFolder(path, context); }
+          catch { if (this.current(context)) { this.folders.delete(path); this.entries.delete(path); } }
         }
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         if (!this.current(context)) return;
@@ -259,6 +292,13 @@ export default class Files extends View {
     });
   }
 
+  // `path` is relative to the shown folder ("" for the folder itself).
+  menu(path, kind, cx) {
+    cx.stop_propagation();
+    if (!this.root) return;
+    openMenu({ path: path ? `${this.root}/${path}` : this.root, kind, root: this.root, on: this.on ?? null, term: captureTerminal() });
+  }
+
   rows(prefix, depth, out, t) {
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
@@ -266,6 +306,7 @@ export default class Files extends View {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+        .on_mouse_down("right", (_e, cx) => this.menu(path, entry.dir ? "dir" : "file", cx))
         .child(entry.dir ? svg(`mods/files-plus/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files-plus/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
@@ -276,6 +317,7 @@ export default class Files extends View {
   }
 
   render(cx) {
+    if (this.role) return renderOverlay(this);
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     const t = theme();
@@ -288,6 +330,8 @@ export default class Files extends View {
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
       .when(Boolean(tabs), el => el.child(tabs))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
+        // Right-click on empty space: the shown folder itself.
+        .on_mouse_down("right", (_e, cx) => this.menu("", "root", cx))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
       .when(Boolean(this.file), el => el.child(this.code

@@ -5,6 +5,7 @@ A layout for the [Herdr](https://herdr.dev) desktop app: Herdr's own `main` wind
 - **agents-plus**: the Agents list also shows Claude Code, Codex and Antigravity sub-agents and
   one-shot CLI runs (`codex exec`, `claude -p`, `agy -p`, `opencode run`) as rows under the agent
   that started them, and each agent's model;
+- **files-plus right-click menu**: send a file to the focused agent (typed into its prompt, no Enter; `@path` for Claude Code), copy path, reveal in Finder, new file/folder, rename, and delete to the Trash (always asks).
 - **files-plus / changes-plus**: the Files and Changes panels follow the git repo the focused agent
   is editing, with a **Launch** / **Project** switch when that differs from where it opened.
 
