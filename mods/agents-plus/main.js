@@ -129,6 +129,29 @@ function oneShot(args) {
   return { cli, model, effort, task: task.length > 70 ? task.slice(0, 69) + "…" : task };
 }
 const CLI_NAME = { codex: "codex exec", opencode: "opencode run", agy: "agy -p", claude: "claude -p" };
+// A Pheidias lane (its heighliner): `env [-u VAR]... PHEIDIAS_LANE=.. PHEIDIAS_JOB=.. [PHEIDIAS_MODE=B|C] /bin/sh -c
+// <wrapper> pheidias-lane <log> <exit> <pid> <tee> <CLI argv...>`, maybe behind hc's login shell. Herdr sees env or
+// sh there, so the terminal's own argv says which CLI runs: {cli, model, effort, task, long}. Mode B is one-shot,
+// C long; without PHEIDIAS_MODE a one-shot form (codex exec, claude -p, agy -p, opencode run) is one-shot.
+const LANE_MARKER = "pheidias-lane";
+const LANE_CLI = { codex: "codex", claude: "claude", agy: "agy", antigravity: "agy", opencode: "opencode" };
+function laneOf(argv) {
+  if (!Array.isArray(argv)) return null;
+  const i = argv.indexOf(LANE_MARKER);
+  if (i < 2 || argv[i - 2] !== "-c") return null;
+  const cli = argv.slice(i + 5);
+  const o = oneShot(cli.join(" "));
+  const j = skipWrappers(cli);
+  const kind = o?.cli ?? LANE_CLI[(cli[j] ?? "").split("/").pop()];
+  if (!kind) return null;
+  const mode = argv.slice(0, i - 2).find((a) => typeof a === "string" && a.startsWith("PHEIDIAS_MODE="))?.slice(14);
+  const words = cli.slice(j + 1);
+  const dd = words.indexOf("--");
+  return {
+    cli: kind, model: o?.model ?? argvModel(dd < 0 ? words : words.slice(0, dd)), effort: o?.effort ?? null, task: o?.task ?? null,
+    long: mode === "C" || (mode !== "B" && !o),
+  };
+}
 const slugOf = (cwd) => cwd.replace(/[^A-Za-z0-9]/g, "-");
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
 // "sonnet" -> "Sonnet", "claude-opus-5-5" -> "Opus 5.5", "gpt-6.2-astra" -> "GPT-6.2 Astra".
@@ -1151,7 +1174,9 @@ export default class Agents extends View {
 
   // A tree row's status word: a virtual sub-agent is listed only while it runs (or as stale).
   stOf(s) {
-    return s.v ? (s.v.stale ? "stale" : "working") : kidStatus(s.t, this.listed);
+    if (s.v) return s.v.stale ? "stale" : "working";
+    // A live Pheidias lane reports no status of its own: it works until its terminal ends.
+    return kidStatus(s.t, this.listed) || (s.lane ? "working" : null);
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
@@ -1246,7 +1271,9 @@ export default class Agents extends View {
       const lines = [...lead, last ? "└" : "├"];
       const next = [...lead, last ? "" : "│"];
       if (n.k) {
-        const item = { t: n.k, lines, path };
+        // A Pheidias lane: its badge; its CLI's icon when Herdr doesn't know it as an agent (else Herdr's own).
+        const lane = this.lane(n.k);
+        const item = { t: n.k, lines, path, lane, prog: lane && !kindOf(n.k) ? this.cliProgram(all, lane.cli) : null };
         item.desc = this.tree(all, n.k.address, next, [...path, n.k.address]);
         out.push(item, ...item.desc);
         return;
@@ -1258,6 +1285,59 @@ export default class Agents extends View {
       item.desc = this.branch(all, addr, { prog, model: v.model ?? owner.model }, (v.kids ?? []).map((c) => ({ v: c })), next, [...path, key]);
       out.push(item, ...item.desc);
     });
+    return out;
+  }
+
+  // A terminal's Pheidias lane (laneOf), read once per terminal; its model falls back to that machine's CLI config.
+  lane(k) {
+    const id = `${k.address}\u0000${k.created_ms ?? ""}`;
+    if (!this.lanes || this.lanes.size > 200) this.lanes = new Map();
+    if (!this.lanes.has(id)) this.lanes.set(id, laneOf(k.argv));
+    const l = this.lanes.get(id);
+    if (!l) return null;
+    const a = String(k.address ?? "");
+    const cfg = (a.includes("/") ? this.remote.get(a.slice(0, a.indexOf("/")))?.cfg : this.cfg) ?? {};
+    return { ...l, model: l.model ?? cfg[l.cli] ?? null };
+  }
+
+  // A lane row's hover box: its name, CLI, how it runs, task, model, effort. The row itself shows no model.
+  laneTip(name, lane, model) {
+    return [
+      name,
+      `Pheidias lane: ${CLI_PROG[lane.cli]?.name ?? lane.cli}, ${lane.long ? "long (interactive)" : "one-shot"}`,
+      lane.task ? `Task: ${lane.task}` : null,
+      model ? `Model: ${model}` : null,
+      lane.effort ? `Effort: ${lane.effort}` : null,
+    ].filter(Boolean).join("\n");
+  }
+
+  laneBadge(t, lane) {
+    return div().flex_none().px(4).rounded(4).border(1).border_color(col(t, "line")).text_size(10).text_color(t.dim).child(lane.long ? "long" : "one-shot");
+  }
+
+  // Pheidias lanes without a parent (their job's own tab) missing from agents(): Herdr doesn't know their CLI, or
+  // they have no pane. Top-level rows shaped like agents(), placed by their pane, else by the terminal's tab and
+  // space labels. A lane Herdr knows keeps its icon and status; another works until its terminal ends.
+  laneRows(all, listed) {
+    const out = [];
+    let sp = null, ps = null;
+    for (const k of all) {
+      if (k.state !== "live" || k.parent || listed.has(k.address)) continue;
+      const lane = this.lane(k);
+      if (!lane) continue;
+      sp ??= spaces();
+      ps ??= panes();
+      const pane = ps.find((p) => p.terminal === k.address);
+      const tabId = pane?.tab ?? k.labels?.["herdr.tab"] ?? null;
+      const space = sp.find((s) => s.tabs.some((x) => x.id === tabId)) ?? sp.find((s) => s.id === k.labels?.["herdr.space"]);
+      const tab = space?.tabs.find((x) => x.id === tabId);
+      out.push({
+        address: k.address, pane: pane?.pane ?? null, space: space?.id ?? "", space_name: space?.name ?? "", tab: tabId,
+        tab_index: tab?.index ?? 0, tab_name: tab?.name ?? "", status: kindOf(k) ? kidStatus(k, new Map()) || "idle" : "working",
+        app: k.report?.app ?? null, program: kindOf(k) ? k.program : this.cliProgram(all, lane.cli),
+        title: k.title ?? "", pane_name: pane?.name ?? null, seq: 0, pinned: Boolean(k.labels?.["herdr.pinned"]), focused: Boolean(pane?.focused),
+      });
+    }
     return out;
   }
 
@@ -1341,9 +1421,13 @@ export default class Agents extends View {
   subRow(t, s, shown, compact) {
     if (s.v) return this.virtRow(t, s, compact);
     const k = s.t;
-    const st = kidStatus(k, this.listed);
-    const pic = icon(k.program, 14, t.foreground);
+    const st = this.stOf(s);
+    const pic = icon(s.prog ?? k.program, 14, t.foreground);
     const on = k.address === shown;
+    // A Pheidias lane: its name and how it runs (one-shot or long); model and the rest on hover.
+    const lane = s.lane;
+    const since = lane ? k.status_ms ?? k.created_ms : null;
+    const where = [String(k.address).includes("/") ? String(k.address).split("/")[0] : null, since ? duration(Date.now() - since) : null].filter(Boolean).join(" · ");
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(39)
@@ -1361,7 +1445,14 @@ export default class Agents extends View {
         .when(Boolean(l), el => el.border_l(1.5).border_color(col(t, "line")))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().min_w(0).truncate().pr(6).text_color(col(t, "child")).child(k.name || k.template || k.program?.name || k.address))
+      .when(!lane, el => el.child(div().flex_1().min_w(0).truncate().pr(6).text_color(col(t, "child")).child(k.name || k.template || k.program?.name || k.address)))
+      .when(Boolean(lane), el => el.tooltip(this.laneTip(k.name || k.address, lane, this.modelOf(k.address) ?? prettyModel(lane.model)))
+        .child(h_flex().flex_1().min_w(0).gap(5).pr(6).items_center()
+          .child(div().min_w(0).flex_shrink(1).truncate().text_color(col(t, "child")).child(k.name || k.address))
+          .child(this.laneBadge(t, lane))))
+      // A terminal on another machine (`<machine>/<terminal>`) says which; a lane also how long since its last
+      // status change (else its start), in the top-level rows' place: "vps · 4m", "vps", "4m".
+      .when(Boolean(where), el => el.child(div().flex_none().mr(6).text_size(11).text_color(t.dim).child(where)))
       .when(s.desc.length > 0, el => el.child(div().mr(4).child(this.foldChip(t, k.address, s.desc))))
       .child(this.status(t, { status: st }, compact));
   }
@@ -1385,8 +1476,15 @@ export default class Agents extends View {
     const collapsed = narrow();
     const sort = sortOf();
     let list = agents();
-    this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
+    // agents-plus: parentless Pheidias lanes Herdr doesn't list, among their space's agents.
+    const lanes = this.laneRows(all, new Set(list.map((a) => a.address)));
+    if (lanes.length) {
+      const at = new Map(spaces().map((s, i) => [s.id, i]));
+      const pos = (a) => at.get(a.space) ?? Infinity;
+      list = [...list, ...lanes].map((a, i) => [a, i]).sort((x, y) => pos(x[0]) - pos(y[0]) || x[1] - y[1]).map(([a]) => a);
+    }
+    this.listed = new Map(list.map((a) => [a.address, a.status]));
     this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();
@@ -1440,7 +1538,11 @@ export default class Agents extends View {
       const more = detail.get(a.address);
       // An agent on another machine (`<machine>/<terminal>`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
-      const model = this.modelOf(a.address);
+      // A Pheidias lane (Herdr's agent or a lane row): its terminal's name and badge; its model only on hover.
+      const term = all.find((k) => k.address === a.address);
+      const lane = term ? this.lane(term) : null;
+      const model = lane ? null : this.modelOf(a.address);
+      const open = () => (a.pane ? run("pane.focus", { pane: a.pane }) : this.peek(a.address));
       if (collapsed) {
         return h_flex()
           .id(`ag-${a.address}`)
@@ -1453,7 +1555,7 @@ export default class Agents extends View {
           .gap(4)
           .when(a.focused, (el) => el.bg(t.selected))
           .hover((s) => s.bg(t.hover))
-          .on_click(() => run("pane.focus", { pane: a.pane }))
+          .on_click(open)
           .child(div().flex_1().min_w(0).whitespace_nowrap().text_right().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1)))
           .child(h_flex().w(14).flex_none().items_center().justify_center().child(this.status(t, a, true)));
       }
@@ -1480,7 +1582,7 @@ export default class Agents extends View {
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, pinned) the row names its space.
       const full = byPriority || isPinned;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const name = lane && term.name ? term.name : full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
       return h_flex()
         .id(`ag-${a.address}`)
         .px(8)
@@ -1497,7 +1599,8 @@ export default class Agents extends View {
           else if (this.hovered === a.address) this.hovered = null;
           cx.notify();
         })
-        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .on_click(open)
+        .when(Boolean(lane), el => el.tooltip(this.laneTip(name, lane, this.modelOf(a.address) ?? prettyModel(lane.model))))
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
           .when(subs.length > 0, el => el.on_click((_e, cx) => {
             cx.stop_propagation();
@@ -1506,7 +1609,8 @@ export default class Agents extends View {
           })).child(pic)))
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
           .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : col(t, "main")).child(name))
-          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
+          .when(full && Boolean(more) && !lane, el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`)))
+          .when(Boolean(lane), el => el.child(this.laneBadge(t, lane))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(Boolean(model), el => el.child(div().flex_none().text_size(11).text_color(col(t, "model")).child(model)))
         .when(subs.length > 0, el => el.child(this.foldChip(t, a.address, subs)))
