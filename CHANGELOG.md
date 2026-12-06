@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-06
 
 ### Added
 
@@ -18,26 +18,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     scripts have not run on Linux yet.
 - Windows with WSL support (when selected in Herdr Settings → Machines): treated as Linux inside
   the distro, with **Reveal in Explorer** via `wslpath` and `powershell.exe`. Untested on real WSL.
-- Partial native Windows support (no WSL) via Windows PowerShell: main agent list, Claude Code
-  sub-agents with model and notes, Files listing, Changes panel (needs `git`), Copy path, Send to
-  agent, New file/folder, Rename, and **Reveal in Explorer**. Codex and Antigravity sub-agents,
-  one-shot and orphan CLI rows, project-follow (panels show the launch folder), and Delete (hidden
-  because Windows can turn a Recycle Bin move into a permanent delete when the bin is off or full)
-  are off. Untested on real Windows (exercised only under PowerShell 7 on macOS with stand-ins).
-- `agents-plus` honours `CLAUDE_CONFIG_DIR` and `CODEX_HOME` on Linux, WSL, and remote machines,
-  and `CLAUDE_CONFIG_DIR` on native Windows (macOS local still uses `~/.claude` and `~/.codex`).
-- Unit test suite (`node --test tests/`, using stand-ins for Herdr and external programs) and a
-  manual Linux smoke script (`tests/files-plus/linux-smoke.mjs`).
+- Native Windows support (no WSL) with full parity via the new Rust helper `herdrplus-probe`
+  (`helper/` Cargo workspace, protocol in `helper/PROTOCOL.md`, unsigned reproducible x64 and arm64
+  binaries in `mods/*/bin/` with `SHA256SUMS` and GitHub build provenance attestations):
+  - Claude Code, Codex and Antigravity sub-agents, one-shot and orphan CLI rows, project-follow,
+    **Reveal in Explorer** (`SHOpenFolderAndSelectItems`, falling back to `explorer.exe /select,`),
+    and **Delete…** (**Move to Recycle Bin**).
+  - Delete on Windows shows the mod's confirmation first, then sends the item to the Recycle Bin;
+    when Windows cannot recycle it, Windows' own permanent-delete confirmation decides; if Windows
+    would delete permanently without asking (Recycle Bin off and Windows' "Display delete
+    confirmation dialog" setting off), the helper refuses (exit 2) and leaves the file in place.
+  - PowerShell fallback when the helper is missing, blocked by security software, wrong version, or
+    failing (retried after 10 minutes): main agent list, Claude Code sub-agents with model and
+    notes, Files listing, Changes panel (needs `git`), Copy path, Send to agent, New file/folder,
+    Rename, and **Reveal in Explorer**; Codex/Antigravity sub-agents, CLI rows, project-follow, and
+    Delete stay off.
+  - Tested on GitHub's Windows runners (`windows-latest` x64 and `windows-11-arm` arm64), including
+    7 Recycle Bin cases with Windows' delete confirmation setting both off and on; not tried by
+    hand on a Windows 11 desktop.
+- `agents-plus` honours `CLAUDE_CONFIG_DIR` and `CODEX_HOME` on Linux, WSL, native Windows (with
+  the helper; PowerShell fallback honours `CLAUDE_CONFIG_DIR` only), and remote machines (macOS
+  local still uses `~/.claude` and `~/.codex`).
+- Test suites and CI workflow (`.github/workflows/helper.yml`): JS unit tests (`node --test tests/`),
+  Rust core tests (`cargo test --locked -p herdrplus-core`), Linux differential test
+  (`helper/tests/differential.mjs`), Windows runner integration, 7-case trash gate, and benchmark
+  tests (`helper/crates/probe/tests/{windows,trash,bench}.rs`), reproducible binary publishing with
+  `SHA256SUMS` and `gh attestation verify`, plus a manual Linux smoke script
+  (`tests/files-plus/linux-smoke.mjs`).
 
 ### Changed
 
 - `files-plus` right-click menu adapts its reveal label and Delete availability per platform
   (**Reveal in Finder** on macOS, **Show in File Manager** on Linux, **Reveal in Explorer** on
-  Windows/WSL; Delete hidden when no safe trash tool is available, on native Windows, and on remote
-  machines).
+  Windows/WSL; **Move to Recycle Bin** on native Windows when `herdrplus-probe` reports `trash`;
+  Delete hidden when no safe trash tool is available, on native Windows without the helper, and on
+  remote machines).
 - Extracted platform detection, `LINUX_SCRIPT`, `parseRound`, and native Windows PowerShell scripts
-  into `mods/agents-plus/platform.js`, and per-platform file menu/command builders into
-  `mods/files-plus/fsops.js`.
+  into `mods/agents-plus/platform.js`, per-platform file menu/command builders into
+  `mods/files-plus/fsops.js`, and native Windows helper discovery/handshake/retry logic into
+  `helper.js` (byte-identical across all three mods).
 
 ### Fixed
 

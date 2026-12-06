@@ -5,7 +5,7 @@ A layout for the [Herdr](https://herdr.dev) desktop app: Herdr's own `main` wind
 - **agents-plus**: the Agents list also shows Claude Code, Codex and Antigravity sub-agents and
   one-shot CLI runs (`codex exec`, `claude -p`, `agy -p`, `opencode run`) as rows under the agent
   that started them, and each agent's model;
-- **files-plus right-click menu**: send a file to the focused agent (typed into its prompt, no Enter; `@path` for Claude Code), copy path, reveal in Finder / File Manager / Explorer, new file/folder, rename, and delete to the Trash (always asks; macOS, and Linux/WSL when `gio` or `trash-put` is installed).
+- **files-plus right-click menu**: send a file to the focused agent (typed into its prompt, no Enter; `@path` for Claude Code), copy path, reveal in Finder / File Manager / Explorer, new file/folder, rename, and delete to the Trash / Recycle Bin (always asks; macOS, Linux/WSL when `gio` or `trash-put` is installed, and native Windows when the helper runs).
 - **files-plus / changes-plus**: the Files and Changes panels follow the git repo the focused agent
   is editing, with a **Launch** / **Project** switch when that differs from where it opened.
 
@@ -45,17 +45,26 @@ shipped layouts and mods are not touched.
 - **Windows with WSL** (selected in Herdr Settings → Machines): treated as Linux inside the distro.
   **Reveal in Explorer** translates paths with `wslpath` and opens Explorer via `powershell.exe`.
   Untested on real WSL.
-- **Native Windows** (no WSL): partial support, via Windows PowerShell. Works: main agent list,
-  Claude Code sub-agents with model and notes, Files listing, Changes panel (needs `git`), Copy
-  path, Send to agent, New file/folder, Rename, and **Reveal in Explorer**. Off: Codex and
-  Antigravity sub-agents, one-shot and orphan CLI rows, project-follow (panels show the launch
-  folder), and Delete (hidden on purpose: Windows can turn a Recycle Bin move into a permanent
-  delete when the bin is off or full, and the mod never deletes permanently). Untested on real
-  Windows (exercised only under PowerShell 7 on macOS with stand-ins).
+- **Native Windows** (no WSL): full parity when the shipped Rust helper `herdrplus-probe` runs
+  (`mods/*/bin/herdrplus-probe-{x64,arm64}.exe`, protocol in [`helper/PROTOCOL.md`](helper/PROTOCOL.md)):
+  Claude Code, Codex and Antigravity sub-agents, one-shot and orphan CLI rows, project-follow,
+  **Reveal in Explorer**, and **Delete…** (**Move to Recycle Bin**). Delete shows the mod's
+  confirmation first, then sends the item to the Recycle Bin; when Windows cannot recycle it (too
+  big, bin off, or a drive without one), Windows' own permanent-delete confirmation asks and
+  decides; if Windows would delete permanently without asking (bin off and Windows' "Display delete
+  confirmation dialog" setting off), the helper refuses and leaves the item in place. Without the
+  helper (missing, blocked by security software, or wrong version), the mods fall back to Windows
+  PowerShell with a reduced feature set (main agent list, Claude Code sub-agents, Files, Changes,
+  Copy path, Send to agent, New file/folder, Rename, and **Reveal in Explorer**; Codex/Antigravity
+  sub-agents, CLI rows, project-follow, and Delete off) and retry the helper after 10 minutes.
+  Tested on GitHub's Windows runners (`windows-latest` x64 and `windows-11-arm` arm64), including
+  7 Recycle Bin cases with Windows' delete confirmation setting both off and on; not tried by hand
+  on a Windows 11 desktop (for example, whether Windows' dialog comes to the front over Herdr).
 - **Remote machines**: expected to be Linux.
 
-`agents-plus` honours `CLAUDE_CONFIG_DIR` and `CODEX_HOME` on Linux, WSL, and remote machines, and
-`CLAUDE_CONFIG_DIR` on native Windows (macOS local still uses `~/.claude` and `~/.codex`).
+`agents-plus` honours `CLAUDE_CONFIG_DIR` and `CODEX_HOME` on Linux, WSL, native Windows (with the
+helper; PowerShell fallback honours `CLAUDE_CONFIG_DIR` only), and remote machines (macOS local
+still uses `~/.claude` and `~/.codex`).
 
 ## Privacy and permissions
 
@@ -65,7 +74,13 @@ The mods run local programs and read, never write, `~/.claude` (or `CLAUDE_CONFI
 - **macOS**: `ps`, `pgrep`, `lsof`, `stat`, `tail`, `perl`, `sqlite3`, `git`, `sh`, `open`, `hc`.
 - **Linux / WSL**: `sh`, `ps`, `stat`, `tail`, `perl`, `sqlite3` or `python3`, `git`, `hc`, plus
   `dbus-send`/`xdg-open` and `gio`/`trash-put` on Linux, or `wslpath` and `powershell.exe` on WSL.
-- **Native Windows**: `powershell`, `git`, `hc`.
+- **Native Windows**: `herdrplus-probe` (shipped in `mods/*/bin/`), `powershell`, `git`, `hc`.
+  `herdrplus-probe` reads the process list, command lines, other same-user processes' environment
+  (`HC_TERMINAL_ID`), which processes hold Codex and Antigravity files open, Codex's SQLite DB
+  (`state_5.sqlite`), and Claude/Codex transcripts. It is read-only except `trash` (and `reveal`
+  opens Explorer), and makes no network requests. The binaries are unsigned for now (some security
+  software may block them; the mods then fall back to PowerShell). They are built reproducibly in
+  CI with `SHA256SUMS` and a GitHub build provenance attestation (`gh attestation verify`).
 
 For agents on machines you added to Herdr they run one `sh` script there over Herdr's existing ssh
 connection. Everything is read and shown locally; nothing is sent anywhere, and the mods make no
@@ -73,5 +88,5 @@ network requests of their own.
 
 ## License
 
-Derived from Herdr's shipped mods and layout (Apache-2.0). See [NOTICE.md](NOTICE.md) and
-[`LICENSES/`](LICENSES/).
+Derived from Herdr's shipped mods and layout, and from Herdr's Windows process-inspection code for
+`herdrplus-probe` (Apache-2.0). See [NOTICE.md](NOTICE.md) and [`LICENSES/`](LICENSES/).
