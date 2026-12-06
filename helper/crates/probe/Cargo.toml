@@ -1,0 +1,53 @@
+[package]
+name = "herdrplus-probe"
+description = "Native helper for herdr-panels-plus on Windows: process table, open files, transcripts, Codex DB, recycle-or-fail delete, reveal."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "herdrplus-probe"
+path = "src/main.rs"
+
+[features]
+default = ["sqlite"]
+sqlite = ["hpcore/sqlite"]
+# Delete (`trash`). Off: `version` prints "trash off" and `trash` refuses with exit 1. Release builds turn it
+# on only when every trash test passed on both Windows runners (see .github/workflows/helper.yml).
+trash = []
+
+[dependencies]
+hpcore = { package = "herdrplus-core", path = "../core", default-features = false }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-core = "0.62"
+
+[dev-dependencies]
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }

@@ -1,0 +1,208 @@
+# herdrplus-probe: build, the design's §11 tests on real Windows runners, the Linux differential test,
+# and (workflow_dispatch only) publishing the binaries into mods/*/bin/ on the dispatching branch.
+name: helper
+
+on:
+  push:
+    branches-ignore: [main]
+    paths: ["helper/**", ".github/workflows/helper.yml", "mods/*/bin/**", "mods/agents-plus/platform.js"]
+  pull_request:
+    paths: ["helper/**", ".github/workflows/helper.yml", "mods/*/bin/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: helper
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked -p herdrplus-core
+
+  differential:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build the helper with the Linux test host
+        working-directory: helper
+        run: cargo build --locked -p herdrplus-probe
+      - name: LINUX_SCRIPT vs helper core, one fixture home
+        run: node helper/tests/differential.mjs helper/target/debug/herdrplus-probe
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: helper
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Rust (rustup if missing, then rust-toolchain.toml)
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $exe = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            $triple = if ('${{ matrix.arch }}' -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$triple/rustup-init.exe" -OutFile $exe
+            & $exe -y --default-toolchain none --profile minimal
+            "$env:USERPROFILE\.cargo\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          rustup toolchain install
+          rustup show active-toolchain
+          $ch = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          "RUSTFLAGS=-C target-feature=+crt-static -C link-arg=/Brepro --remap-path-prefix=${{ github.workspace }}=/src --remap-path-prefix=$ch=/cargo" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Core tests
+        run: cargo test --locked --release -p herdrplus-core
+      - name: Build (release, Delete on) and fakecli
+        run: |
+          cargo build --locked --release -p herdrplus-probe --features trash
+          cargo build --locked --release -p fakecli
+      - name: 32-bit fakecli (WOW64 environment read)
+        id: i686
+        continue-on-error: true
+        run: |
+          rustup target add i686-pc-windows-msvc
+          cargo build --locked --release -p fakecli --target i686-pc-windows-msvc
+          "FAKECLI_I686=${{ github.workspace }}\helper\target\i686-pc-windows-msvc\release\fakecli.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: x64 fakecli under emulation (arm64 only)
+        if: matrix.arch == 'arm64'
+        continue-on-error: true
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --locked --release -p fakecli --target x86_64-pc-windows-msvc
+          "FAKECLI_X64=${{ github.workspace }}\helper\target\x86_64-pc-windows-msvc\release\fakecli.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: "§11 tests 1-6, 8 (fakecli as codex/claude/agy)"
+        run: cargo test --locked --release -p herdrplus-probe --features trash --test windows -- --nocapture --test-threads=1
+      - name: "§11 test 7: trash (the Delete gate)"
+        id: trash
+        continue-on-error: true
+        run: cargo test --locked --release -p herdrplus-probe --features trash --test trash -- --nocapture --test-threads=1
+      - name: "§11 test 9: benchmark"
+        id: bench
+        continue-on-error: true
+        run: cargo test --locked --release -p herdrplus-probe --features trash --test bench -- --nocapture
+      - name: Real Codex CLI (risk check, informational)
+        continue-on-error: true
+        timeout-minutes: 8
+        run: ./ci/codex-real.ps1 -Probe target/release/herdrplus-probe.exe
+      - name: JS tests (node --test tests)
+        id: js
+        continue-on-error: true
+        working-directory: .
+        run: node --test "tests/**/*.test.mjs"
+      - name: Release binaries (Delete on and off) and gate
+        run: |
+          New-Item -ItemType Directory -Force dist/on, dist/off | Out-Null
+          Copy-Item target/release/herdrplus-probe.exe dist/on/herdrplus-probe-${{ matrix.arch }}.exe
+          cargo build --locked --release -p herdrplus-probe
+          Copy-Item target/release/herdrplus-probe.exe dist/off/herdrplus-probe-${{ matrix.arch }}.exe
+          "${{ steps.trash.outcome }}" | Out-File -Encoding ascii -NoNewline dist/gate-${{ matrix.arch }}.txt
+          foreach ($v in 'on', 'off') {
+            $f = "dist/$v/herdrplus-probe-${{ matrix.arch }}.exe"
+            $ver = & $f version
+            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower()
+            $line = "$v $((Get-Item $f).Length) bytes sha256 $h version: $($ver -replace "`t", ' | ')"
+            Write-Output $line
+            "- ${{ matrix.arch }} $line" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+          "- ${{ matrix.arch }} trash gate: ${{ steps.trash.outcome }}; bench: ${{ steps.bench.outcome }}; i686: ${{ steps.i686.outcome }}; js: ${{ steps.js.outcome }}" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-${{ matrix.arch }}
+          path: helper/dist
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref_name != 'main'
+    needs: [core, differential, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Pick the variant (Delete only when the trash gate passed on both runners)
+        id: pick
+        run: |
+          set -eu
+          gx=$(cat art/probe-x64/gate-x64.txt); ga=$(cat art/probe-arm64/gate-arm64.txt)
+          if [ "$gx" = success ] && [ "$ga" = success ]; then v=on; else v=off; fi
+          echo "trash gate x64=$gx arm64=$ga -> Delete $v" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "variant=$v" >> "$GITHUB_OUTPUT"
+          mkdir -p out
+          cp "art/probe-x64/$v/herdrplus-probe-x64.exe" "art/probe-arm64/$v/herdrplus-probe-arm64.exe" out/
+          (cd out && sha256sum herdrplus-probe-x64.exe herdrplus-probe-arm64.exe > SHA256SUMS && cat SHA256SUMS)
+          for m in agents-plus files-plus changes-plus; do
+            mkdir -p "mods/$m/bin"
+            cp out/herdrplus-probe-x64.exe out/herdrplus-probe-arm64.exe out/SHA256SUMS "mods/$m/bin/"
+          done
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/herdrplus-probe-*.exe
+      - name: Commit to ${{ github.ref_name }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add mods/agents-plus/bin mods/files-plus/bin mods/changes-plus/bin
+          if git diff --cached --quiet; then echo "binaries unchanged"; exit 0; fi
+          git commit -m "helper: herdrplus-probe binaries (Delete ${{ steps.pick.outputs.variant }}) from run ${{ github.run_id }}"
+          git push origin "HEAD:${{ github.ref_name }}"
+
+  verify:
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [publish]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || '' }}
+      - name: Committed binaries match SHA256SUMS, the three copies agree, and carry an attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          found=0
+          for m in agents-plus files-plus changes-plus; do
+            d="mods/$m/bin"
+            [ -f "$d/SHA256SUMS" ] || continue
+            found=1
+            (cd "$d" && sha256sum -c SHA256SUMS)
+            cmp "$d/SHA256SUMS" mods/agents-plus/bin/SHA256SUMS
+          done
+          if [ "$found" = 0 ]; then echo "no committed binaries yet"; exit 0; fi
+          for f in mods/agents-plus/bin/herdrplus-probe-*.exe; do gh attestation verify "$f" --repo "${{ github.repository }}"; done

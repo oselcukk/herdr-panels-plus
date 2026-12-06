@@ -1,0 +1,22 @@
+[package]
+name = "herdrplus-core"
+description = "Platform-free part of herdrplus-probe: protocol, argument decoding, transcript parsers, round logic."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "hpcore"
+
+[features]
+default = ["sqlite"]
+# The Codex state DB reader (bundled SQLite, a C compile). Off: `cargo check` without a C toolchain.
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+
+[dev-dependencies]

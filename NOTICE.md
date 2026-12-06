@@ -16,6 +16,14 @@ Icons copied unchanged from the shipped `files` mod: `chevron-down.svg`, `chevro
 the two chevrons derive from Feather (MIT, [`LICENSES/Feather-MIT.txt`](LICENSES/Feather-MIT.txt)).
 `changes.svg` comes from the shipped `changes` mod.
 
+The native Windows helper `herdrplus-probe` (`helper/`, built into `mods/*/bin/herdrplus-probe-*.exe`)
+contains code adapted from Herdr's `src/platform/windows.rs` at commit `e8d7d97` (Apache-2.0): the
+process snapshot, the command-line, creation-time, PEB and environment readers. The adapted file is
+[`helper/crates/probe/src/win/process.rs`](helper/crates/probe/src/win/process.rs); its header says
+what was taken and how it was modified. The helper's binaries also include SQLite (public domain, via
+the `rusqlite`/`libsqlite3-sys` crates, MIT) and the Rust crates `windows`/`windows-sys` (MIT or
+Apache-2.0) and `serde_json` (MIT or Apache-2.0).
+
 "Herdr" is the name of the upstream project; this repository is not affiliated with or endorsed by it.
 
 The right-click menu in `files-plus` (`actions.js`, `menu.js`) adapts parts of linziyanleo's Files Plus mod

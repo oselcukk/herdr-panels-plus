@@ -1,0 +1,4 @@
+# Static CRT (no VC++ runtime on the user's machine) and a reproducible PE header. CI sets RUSTFLAGS
+# itself (adding --remap-path-prefix), which replaces these; keep both lists in step.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro"]
