@@ -275,8 +275,9 @@ pub fn codex_candidates(codex: &Path) -> Vec<(PathBuf, bool)> {
     rollouts(codex).into_iter().map(|(p, _)| (p, false)).collect()
 }
 
-/// Rollout files with their mtime (seconds), from the folder listing itself (on Windows the listing
-/// carries the times, so no file is opened).
+/// Rollout files with their mtime (seconds). The mtime is asked of the file itself: on Windows the
+/// folder listing's copy goes stale while a holder keeps the file open and appends (seen on the CI
+/// runners), and those files are the ones looked for.
 fn rollouts(codex: &Path) -> Vec<(PathBuf, f64)> {
     let mut out = Vec::new();
     let mut stack = vec![(codex.join("sessions"), 0usize)];
