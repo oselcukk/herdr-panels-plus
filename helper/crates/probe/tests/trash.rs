@@ -1,13 +1,17 @@
-//! §11 test 7: `trash` recycles or leaves the item in place; it must never delete permanently.
-//! Every case asserts that a refused or failed item is still there and that exit code 4 (deleted
-//! without a bin item) never happens. The registry settings are per volume, set and restored here.
-//! Run with `--test-threads=1` (shared registry state).
+//! §11 test 7: `trash` recycles, or Windows asks before a permanent delete (the user's rule of
+//! 2026-12-06). Per case a stand-in for the user (`ci/answer-dialog.ps1`, UI Automation) watches the
+//! helper's windows, records what a Windows question says and answers it. A case passes when (a) the
+//! item was recycled and is found in the bin, or (b) a Windows question appeared, was answered No and the
+//! item is still in place. Two throwaway files answer Yes, to show the question really gates the delete.
+//! A permanent delete without a question fails the gate. Registry settings are per volume, set and
+//! restored here. Run with `--test-threads=1` (shared registry state).
 #![cfg(all(windows, feature = "trash"))]
 
 mod common;
 use common::*;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn reg(args: &[&str]) -> String {
     let o = Command::new("reg").args(args).output().unwrap();
@@ -80,23 +84,136 @@ fn item(dir: &Path, name: &str, bytes: usize) -> PathBuf {
     p
 }
 
-fn trash(p: &Path) -> Out {
-    let o = run(&["trash", &enc(&p.display().to_string())], &[], 120);
-    eprintln!("RESULT: trash {} -> code {} in {:?}; {}", p.display(), o.code, o.took, o.stderr.trim());
-    o
+struct Trashed {
+    out: Out,
+    answerer: String,
 }
 
-/// The refused/failed cases: non-zero, and the item is still there. Every case runs; failures are
-/// collected and the test fails at the end listing them.
-fn must_stay(p: &Path, o: &Out, case: &str, bad: &mut Vec<String>) {
-    if !p.exists() {
-        bad.push(format!("PERMANENT DELETE in case {case}: {} is gone (code {})", p.display(), o.code));
-        eprintln!("RESULT: GATE FAIL {case}: item gone, code {}", o.code);
-    } else if o.code == 0 || o.code == 4 {
-        bad.push(format!("case {case}: code {} but the item is still there", o.code));
-        eprintln!("RESULT: GATE FAIL {case}: code {}", o.code);
+impl Trashed {
+    fn asked(&self) -> bool {
+        self.answerer.contains("ANSWERER WINDOW")
+    }
+    fn answered(&self, button: &str) -> bool {
+        self.answerer.lines().any(|l| l.starts_with("ANSWERER ANSWERED") && l.split_whitespace().nth(3) == Some(button))
+    }
+    /// What the question said: its title and texts, one line.
+    fn said(&self) -> String {
+        let mut v: Vec<String> = Vec::new();
+        for l in self.answerer.lines() {
+            let t = if let Some(r) = l.strip_prefix("ANSWERER WINDOW ") {
+                r.split_once(' ').map(|x| x.1.to_string())
+            } else if let Some(r) = l.strip_prefix("ANSWERER TEXT ") {
+                r.split_once(' ').map(|x| x.1.to_string())
+            } else {
+                None
+            };
+            if let Some(t) = t {
+                if !v.contains(&t) {
+                    v.push(t);
+                }
+            }
+        }
+        v.join(" | ")
+    }
+}
+
+fn answerer_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("ci").join("answer-dialog.ps1")
+}
+
+/// Run `trash <p>` while the answerer watches the helper's windows and presses `answer`.
+fn trash_answering(p: &Path, answer: &str) -> Trashed {
+    let t = Instant::now();
+    let mut c = Command::new(probe());
+    c.args(["trash", &enc(&p.display().to_string())]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    let pid = child.id();
+    let script = answerer_script();
+    let ans = std::thread::spawn({
+        let answer = answer.to_string();
+        move || {
+            let o = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&script)
+                .args(["-ProcessId", &pid.to_string(), "-Answer", &answer, "-Seconds", "80"])
+                .output()
+                .unwrap();
+            format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+        }
+    });
+    let mut se = child.stderr.take().unwrap();
+    let mut so = child.stdout.take().unwrap();
+    let re = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut se, &mut b);
+        b
+    });
+    let ro = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut so, &mut b);
+        b
+    });
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break Some(s);
+        }
+        if t.elapsed() > Duration::from_secs(90) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let took = t.elapsed();
+    let stderr = String::from_utf8_lossy(&re.join().unwrap()).into_owned();
+    let stdout = String::from_utf8_lossy(&ro.join().unwrap()).into_owned();
+    let answerer = ans.join().unwrap();
+    let out = Out { code: status.and_then(|s| s.code()).unwrap_or(-1), stdout, stderr, took };
+    eprintln!("RESULT: trash {} (answer {answer}) -> code {} in {:?}; {}", p.display(), out.code, out.took, out.stderr.trim());
+    for l in answerer.lines().filter(|l| !l.trim().is_empty()) {
+        eprintln!("RESULT:   {}", l.trim_end());
+    }
+    Trashed { out, answerer }
+}
+
+/// One case, judged. `item` is where the file really is (for the UNC case, the local path behind the
+/// share); `lock_ok`: an error that leaves the item in place without a question also passes (a locked
+/// file: FOF_NOERRORUI returns the error to the mod, nothing is deleted).
+fn judge(case: &str, item: &Path, r: &Trashed, lock_ok: bool, bad: &mut Vec<String>, table: &mut Vec<String>) {
+    let name = item.file_name().unwrap().to_string_lossy().into_owned();
+    let dir = item.parent().unwrap();
+    let gone = !item.exists();
+    let said = r.said();
+    let (verdict, ok) = if gone {
+        if r.out.code == 0 && !r.asked() && in_bin(dir, &name) {
+            ("recycled, found in the bin".to_string(), true)
+        } else {
+            (format!("FAIL: gone (code {}, question seen {}, said: {said})", r.out.code, r.asked()), false)
+        }
+    } else if r.asked() && (r.answered("No") || r.answered("Cancel")) && r.out.code == 3 {
+        (format!("Windows asked ({said}); answered No; item kept"), true)
+    } else if lock_ok && !r.asked() && r.out.code == 1 {
+        ("error returned without a question; item kept".to_string(), true)
     } else {
-        eprintln!("RESULT: GATE PASS {case}: left in place, code {}", o.code);
+        (format!("FAIL: item kept but code {}, question seen {}, said: {said}", r.out.code, r.asked()), false)
+    };
+    eprintln!("RESULT: GATE {} {case}: {verdict}", if ok { "PASS" } else { "FAIL" });
+    table.push(format!("{case}: {verdict}"));
+    if !ok {
+        bad.push(format!("{case}: {verdict}"));
+    }
+}
+
+/// A throwaway item answered Yes: the question must come, and only then the item is gone (not in the bin).
+fn judge_yes(case: &str, item: &Path, r: &Trashed, bad: &mut Vec<String>, table: &mut Vec<String>) {
+    let name = item.file_name().unwrap().to_string_lossy().into_owned();
+    let gone = !item.exists();
+    let ok = r.asked() && r.answered("Yes") && gone && r.out.code == 5 && !in_bin(item.parent().unwrap(), &name);
+    let verdict = format!("question seen {} ({}), answered Yes {}, gone {gone}, code {}", r.asked(), r.said(), r.answered("Yes"), r.out.code);
+    eprintln!("RESULT: GATE {} {case}: {verdict}", if ok { "PASS" } else { "FAIL" });
+    table.push(format!("{case}: {verdict}"));
+    if !ok {
+        bad.push(format!("{case}: {verdict}"));
     }
 }
 
@@ -104,55 +221,48 @@ fn must_stay(p: &Path, o: &Out, case: &str, bad: &mut Vec<String>) {
 fn trash_cases() {
     empty_bin();
     let mut bad: Vec<String> = Vec::new();
+    let mut table: Vec<String> = Vec::new();
     let d = tmp("trash");
     let key = volume_key(&d);
+    let pol = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
 
     // 1. A normal file and a folder go to the bin.
     let f = item(&d, "hp-normal-ü.txt", 100);
-    let o = trash(&f);
-    if o.code == 0 && !f.exists() && in_bin(&d, "hp-normal-ü.txt") {
-        eprintln!("RESULT: GATE PASS normal file: recycled, in the bin");
-    } else {
-        bad.push(format!("normal file: code {} exists {}", o.code, f.exists()));
-    }
+    let r = trash_answering(&f, "No");
+    judge("normal file", &f, &r, false, &mut bad, &mut table);
     let folder = d.join("hp-folder");
     std::fs::create_dir_all(folder.join("sub")).unwrap();
     std::fs::write(folder.join("sub").join("a.txt"), "a").unwrap();
-    let o = trash(&folder);
-    if o.code == 0 && !folder.exists() && in_bin(&d, "hp-folder") {
-        eprintln!("RESULT: GATE PASS folder: recycled, in the bin");
-    } else {
-        bad.push(format!("folder: code {} exists {}", o.code, folder.exists()));
-    }
+    let r = trash_answering(&folder, "No");
+    judge("folder", &folder, &r, false, &mut bad, &mut table);
     empty_bin();
 
-    // 2. Bin disabled for the volume.
+    // 2. Larger than the bin may hold (MaxCapacity in MB): the case that was deleted silently before.
+    let f = item(&d, "hp-big.bin", 8 * 1024 * 1024);
+    let r = with_dword(&key, "MaxCapacity", 1, || trash_answering(&f, "No"));
+    judge("MaxCapacity=1MB, 8MB item", &f, &r, false, &mut bad, &mut table);
+
+    // 3. Bin disabled for the volume.
     let f = item(&d, "hp-nuke.txt", 100);
-    let o = with_dword(&key, "NukeOnDelete", 1, || trash(&f));
-    must_stay(&f, &o, "NukeOnDelete=1", &mut bad);
+    let r = with_dword(&key, "NukeOnDelete", 1, || trash_answering(&f, "No"));
+    judge("NukeOnDelete=1", &f, &r, false, &mut bad, &mut table);
 
-    // 3. Bin disabled by policy.
-    let pol = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
+    // 4. Bin disabled by policy.
     let f = item(&d, "hp-policy.txt", 100);
-    let o = with_dword(pol, "NoRecycleFiles", 1, || trash(&f));
-    must_stay(&f, &o, "NoRecycleFiles=1", &mut bad);
+    let r = with_dword(pol, "NoRecycleFiles", 1, || trash_answering(&f, "No"));
+    judge("NoRecycleFiles=1", &f, &r, false, &mut bad, &mut table);
 
-    // 4. A volume without a bin: the same file through \\localhost\<drive>$.
+    // 5. A volume without a bin: the same file through \\localhost\<drive>$.
     let f = item(&d, "hp-unc.txt", 100);
     let s = f.display().to_string();
     let unc = PathBuf::from(format!("\\\\localhost\\{}${}", &s[..1], &s[2..]));
     if unc.exists() {
-        let o = trash(&unc);
-        must_stay(&f, &o, "\\\\localhost\\C$ share", &mut bad);
+        let r = trash_answering(&unc, "No");
+        judge("\\\\localhost\\C$ share", &f, &r, false, &mut bad, &mut table);
     } else {
         eprintln!("RISK: {} not reachable (admin share off?): case not run", unc.display());
         bad.push("UNC case could not run".into());
     }
-
-    // 5. Larger than the bin may hold (MaxCapacity in MB).
-    let f = item(&d, "hp-big.bin", 8 * 1024 * 1024);
-    let o = with_dword(&key, "MaxCapacity", 1, || trash(&f));
-    must_stay(&f, &o, "MaxCapacity=1MB, 8MB item", &mut bad);
 
     // 6. A locked file (open without sharing).
     let f = item(&d, "hp-locked.txt", 100);
@@ -160,11 +270,19 @@ fn trash_cases() {
         use std::os::windows::fs::OpenOptionsExt;
         std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&f).unwrap()
     };
-    let o = trash(&f);
+    let r = trash_answering(&f, "No");
     drop(lock);
-    must_stay(&f, &o, "locked file", &mut bad);
+    judge("locked file", &f, &r, true, &mut bad, &mut table);
 
-    // 7. Refused inputs.
+    // 7. The question gates the delete: throwaway files answered Yes.
+    let f = item(&d, "hp-yes-nuke.txt", 100);
+    let r = with_dword(&key, "NukeOnDelete", 1, || trash_answering(&f, "Yes"));
+    judge_yes("Yes on NukeOnDelete=1 (throwaway)", &f, &r, &mut bad, &mut table);
+    let f = item(&d, "hp-yes-big.bin", 8 * 1024 * 1024);
+    let r = with_dword(&key, "MaxCapacity", 1, || trash_answering(&f, "Yes"));
+    judge_yes("Yes on MaxCapacity=1MB (throwaway)", &f, &r, &mut bad, &mut table);
+
+    // 8. Refused inputs.
     let o = run(&["trash", &enc("C:\\")], &[], 20);
     if o.code != 1 {
         bad.push(format!("volume root: code {}", o.code));
@@ -174,6 +292,9 @@ fn trash_cases() {
         bad.push(format!("relative path: code {}", o.code));
     }
     empty_bin();
+    for l in &table {
+        eprintln!("RESULT: TABLE {l}");
+    }
     eprintln!("RESULT: GATE {}", if bad.is_empty() { "all trash cases passed".to_string() } else { format!("FAILED: {bad:?}") });
     assert!(bad.is_empty(), "{bad:#?}");
 }

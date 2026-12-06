@@ -5,9 +5,9 @@ name: helper
 on:
   push:
     branches-ignore: [main]
-    paths: ["helper/**", ".github/workflows/helper.yml", "mods/*/bin/**", "mods/agents-plus/platform.js"]
+    paths: ["helper/**", ".github/workflows/helper.yml", "mods/*/bin/**", "mods/**/*.js", "tests/**"]
   pull_request:
-    paths: ["helper/**", ".github/workflows/helper.yml", "mods/*/bin/**"]
+    paths: ["helper/**", ".github/workflows/helper.yml", "mods/*/bin/**", "mods/**/*.js", "tests/**"]
   workflow_dispatch:
 
 permissions:
@@ -103,9 +103,10 @@ jobs:
           "FAKECLI_X64=${{ github.workspace }}\helper\target\x86_64-pc-windows-msvc\release\fakecli.exe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: "§11 tests 1-6, 8 (fakecli as codex/claude/agy)"
         run: cargo test --locked --release -p herdrplus-probe --features trash --test windows -- --nocapture --test-threads=1
-      - name: "§11 test 7: trash (the Delete gate)"
+      - name: "§11 test 7: trash (the Delete gate: recycled, or Windows asks and the answer decides)"
         id: trash
         continue-on-error: true
+        timeout-minutes: 20
         run: cargo test --locked --release -p herdrplus-probe --features trash --test trash -- --nocapture --test-threads=1
       - name: "§11 test 9: benchmark"
         id: bench
