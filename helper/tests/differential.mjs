@@ -73,12 +73,17 @@ c.commit()`, join(X, "state_5.sqlite"), PARENT, CHILD, rp, rc]);
     const r = P.parseRound(out, now);
     const mine = new Set([sleeper.pid, cx, ag]);
     const sorted = (x) => JSON.stringify(x, (k, v) => (v instanceof Map ? [...v].sort((a, b) => String(a[0]).localeCompare(String(b[0]))) : v instanceof Set ? [...v].sort() : v));
-    const procs = [...r.procs].filter(([pid]) => mine.has(pid)).map(([pid, p]) => [pid, p.ppid, p.args, Math.round(p.start / 2000)]);
+    const procs = [...r.procs].filter(([pid]) => mine.has(pid)).map(([pid, p]) => ({ pid, ppid: p.ppid, args: p.args, start: p.start })).sort((a, b) => a.pid - b.pid);
     delete r.procs; delete r.kids;
-    return { procs: JSON.stringify(procs.sort((a, b) => a[0] - b[0])), rest: JSON.parse(sorted(r)) };
+    return { procs, rest: JSON.parse(sorted(r)) };
   };
   const a = norm(sh), b = norm(hp);
-  assert.equal(b.procs, a.procs, "P lines of the fixture processes");
+  assert.equal(b.procs.length, a.procs.length, "P lines of the fixture processes");
+  a.procs.forEach((x, i) => {
+    const y = b.procs[i];
+    assert.deepEqual([y.pid, y.ppid, y.args], [x.pid, x.ppid, x.args], "P line pid/ppid/args");
+    assert.ok(Math.abs(y.start - x.start) <= 2000, `P start ${y.start} vs ${x.start}`);
+  });
   assert.deepEqual(b.rest, a.rest);
   // Sanity: the fixture exercised every section.
   const r = P.parseRound(hp, now);

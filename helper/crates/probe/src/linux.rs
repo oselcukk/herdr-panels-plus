@@ -55,7 +55,7 @@ impl Host for ProcHost {
     fn env_var(&self, pid: u32, name: &str) -> Option<String> {
         let b = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
         let pre = format!("{name}=");
-        b.split(|&c| c == 0).filter_map(|v| v.strip_prefix(pre.as_bytes())).last().map(|v| String::from_utf8_lossy(v).into_owned())
+        b.split(|&c| c == 0).filter_map(|v| v.strip_prefix(pre.as_bytes())).next_back().map(|v| String::from_utf8_lossy(v).into_owned())
     }
     fn open_files(&self, pids: &[u32], _candidates: &mut dyn FnMut() -> Vec<(PathBuf, bool)>) -> Result<Vec<(u32, PathBuf)>, String> {
         let mut out = Vec::new();

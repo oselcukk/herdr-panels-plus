@@ -262,7 +262,7 @@ mod tests {
         std::fs::write(sub.join("other.jsonl"), "x\n").unwrap();
         let ds = sub.to_string_lossy().to_string();
         let out = edits(&ds, &[]);
-        assert_eq!(out, format!("F\t{ds}/agent-1.jsonl\nOFF\t2\n"));
+        assert_eq!(out, format!("F\t{}\nOFF\t2\n", join(&ds, "agent-1.jsonl")));
         assert_eq!(join("C:\\a", "b"), "C:\\a\\b");
         assert_eq!(join("C:/a", "b"), "C:/a/b");
         assert_eq!(join("/a/", "b"), "/a/b");
