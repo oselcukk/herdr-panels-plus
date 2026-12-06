@@ -34,14 +34,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     Rename, and **Reveal in Explorer**; Codex/Antigravity sub-agents, CLI rows, project-follow, and
     Delete stay off.
   - Tested on GitHub's Windows runners (`windows-latest` x64 and `windows-11-arm` arm64), including
-    7 Recycle Bin cases with Windows' delete confirmation setting both off and on; not tried by
+    the Recycle Bin gate cases (recycled, kept, or deleted only after a Yes to Windows' question
+    about deleting it for good) with Windows' delete confirmation setting both off and on; not tried by
     hand on a Windows 11 desktop.
 - `agents-plus` honours `CLAUDE_CONFIG_DIR` and `CODEX_HOME` on Linux, WSL, native Windows (with
   the helper; PowerShell fallback honours `CLAUDE_CONFIG_DIR` only), and remote machines (macOS
   local still uses `~/.claude` and `~/.codex`).
 - Test suites and CI workflow (`.github/workflows/helper.yml`): JS unit tests (`node --test tests/`),
   Rust core tests (`cargo test --locked -p herdrplus-core`), Linux differential test
-  (`helper/tests/differential.mjs`), Windows runner integration, 7-case trash gate, and benchmark
+  (`helper/tests/differential.mjs`), Windows runner integration, trash gate, and benchmark
   tests (`helper/crates/probe/tests/{windows,trash,bench}.rs`), reproducible binary publishing with
   `SHA256SUMS` and `gh attestation verify`, plus a manual Linux smoke script
   (`tests/files-plus/linux-smoke.mjs`).

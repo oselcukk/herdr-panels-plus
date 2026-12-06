@@ -31,76 +31,77 @@ guess). Sections: `procs`, `codex-open`, `codex-db`, `agy-open`, `args`. `parseR
 - `round`, `session`, `edits`, `roots`, `codex-threads`, `procs`, `version`: always 0. A failure is a
   `!` line (a non-zero exit would switch the helper off for 10 minutes in the mods).
 - `trash` (see "Delete" below): **0** recycled (a Recycle Bin item was created); **3** Windows asked
-  before a permanent delete and the answer was No (or Cancel): left in place, not an error; **5**
-  deleted for good after Windows asked and the user said Yes; **2** refused: the delete would not have
-  recycled and Windows had not asked (the belt), left in place; **1** error (not absolute, a volume root,
-  missing, locked, Delete off in this build, ...; left in place); **4** deleted for good although no
-  Windows question was seen (never expected; reported loudly). A message goes to stderr, with the
-  shell's transfer flags, the sink's counts and every window the shell showed (class, title, texts).
+  about deleting it for good and the answer was No (or Cancel): left in place, not an error; **5**
+  deleted for good after Windows asked about deleting it for good and the user said Yes; **2** refused:
+  the delete would not have recycled and Windows did not ask about deleting it for good, left in place;
+  **1** error (not absolute, a volume root, missing, locked — also after a Yes —, Delete off in this
+  build, ...; left in place); **4** deleted for good although Windows did not ask about a permanent
+  delete (never expected; reported loudly). A message goes to stderr with each pass's flags, the sink's
+  record and every window the shell showed (class, title, texts).
 - `reveal`: 0 shown (or the `explorer.exe /select,` fallback started), 1 error (missing path).
 
 ## Delete (`trash`)
 
 The rule (user's decision, 2026-12-06): Windows' own behaviour. The item goes to the Recycle Bin; when
 Windows cannot recycle it (too big for the bin, the bin off for the volume or by policy, a volume
-without a bin), Windows' own permanent-delete question asks the user and the answer decides. Never
-allowed: a permanent delete that Windows did not ask about. The mod asks its own "Move … to the Recycle
-Bin?" first, as on macOS.
+without a bin), Windows' own question about deleting it for good asks the user and the answer decides.
+Never allowed: a permanent delete that Windows did not ask about **as a permanent delete** (a Yes to
+"move to the Recycle Bin?" is not one). The mod asks its own "Move … to the Recycle Bin?" first, as on
+macOS.
 
-`IFileOperation::DeleteItem` with these operation flags:
+Which question counts is decided by *when* it appeared relative to what the shell had decided, observed
+through an `IFileOperationProgressSink`, never by the question's (localised) text
+(`crates/probe/src/verdict.rs`, pure and tested on every platform). At most two operations
+(`IFileOperation::DeleteItem`):
 
-| Flag | Why |
-|---|---|
-| `FOF_ALLOWUNDO`, `FOFX_RECYCLEONDELETE` | recycle when the volume can |
-| `FOFX_ADDUNDORECORD` | Explorer's Undo knows about it |
-| `FOF_WANTNUKEWARNING` | "Send a warning if a file or folder is being destroyed during a delete operation rather than recycled" ([SetOperationFlags](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags)) |
-| `FOF_SILENT` | no progress window, so any new window of the helper is a shell question (the watcher below) |
-| `FOF_NOERRORUI` | errors (a locked file) come back as an exit code; the mod shows them |
-| `FOFX_EARLYFAILURE` | stop at the first error |
+1. **Recycle pass**: `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_WANTNUKEWARNING |
+   FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOFX_EARLYFAILURE`. `FOF_NOCONFIRMATION`: no
+   question before the shell starts, so no "move to the Recycle Bin?" can appear.
+   `FOF_WANTNUKEWARNING` ("Send a warning if a file or folder is being destroyed during a delete
+   operation rather than recycled",
+   [SetOperationFlags](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags))
+   still shows the too-big warning with it (run 47597403300, both runners), after a `PreDeleteItem`
+   that carries `TSF_DELETE_RECYCLE_IF_POSSIBLE`. A permanent delete in this pass counts as asked only
+   when a window appeared after that `PreDeleteItem` and before the `PostDeleteItem` that reported no
+   Recycle Bin item. A `PreDeleteItem` **without** `TSF_DELETE_RECYCLE_IF_POSSIBLE` (the shell has
+   decided not to recycle: bin off, by policy, no bin on the volume) is vetoed (`E_ABORT`) whatever
+   was seen.
+2. **Permanent pass**, only after that veto: `FOF_SILENT | FOF_NOERRORUI | FOFX_EARLYFAILURE`, no
+   `FOF_ALLOWUNDO` (as Shift+Delete), no `FOF_NOCONFIRMATION`. The shell is asked to delete for good,
+   so any question it shows is about that, and it appears after the no-recycle decision was observed.
+   Its `PreDeleteItem` is vetoed unless a window was seen first (exit 2).
 
-**Not** `FOF_NOCONFIRMATION`: Microsoft says `FOF_WANTNUKEWARNING` only "partially overrides" it, and
-on the CI runners (run 47597403300, both architectures) it did: with both flags Windows asked for the
-too-big case but deleted for good without a question with `NukeOnDelete=1`, `NoRecycleFiles=1` and on
-`\\localhost\C$`.
-
-What Windows asks without it, measured on both runners (run 47598572669, belt off, the bin's "Display
-delete confirmation dialog" setting off = Windows' default, and on):
+Measured on both runners (run 47601844595; the bin's "Display delete confirmation dialog" setting off =
+Windows' default, and on; identical on x64 and arm64):
 
 | Case | Setting off | Setting on |
 |---|---|---|
-| normal file, folder | nothing; recycled | "Are you sure you want to move this file/folder to the Recycle Bin?" |
-| too big for the bin (`MaxCapacity`) | "This file is too big to recycle. Do you want to permanently delete it?" | "move to the Recycle Bin?", then the too-big question |
-| `\\localhost\C$` (no bin) | "Are you sure you want to permanently delete this file?" | the same |
-| `NukeOnDelete=1`, `NoRecycleFiles=1` | **nothing: deleted for good** | "Are you sure you want to permanently delete this file?" |
-| locked file | no question; error `0x80270027` | "move to the Recycle Bin?"; No keeps it |
+| normal file, folder | recycled (0), no question | the same |
+| too big for the bin (`MaxCapacity`) | recycle pass: "This file is too big to recycle. Do you want to permanently delete it?"; No 3, Yes 5 | the same |
+| `\\localhost\C$` (no bin) | permanent pass: "Are you sure you want to permanently delete this file?"; No 3, Yes 5 | the same |
+| `NukeOnDelete=1`, `NoRecycleFiles=1` | permanent pass: no question, refused (2) | permanent pass: "permanently delete?"; No 3, Yes 5 |
+| locked file | error `0x80270027` (1), no question | the same |
+| locked file on the share, Yes | error after the Yes (1) | the same |
 
-So with the bin off and the setting off, Windows itself would delete for good without asking. That is
-the one thing the rule forbids, so the belt (below) refuses it: exit 2, the item stays, and the mod says
-Windows would have deleted it for good without asking. With the setting on, Windows asks its own
-questions in every case (the mod's question comes first, as Explorer's Delete key plus that setting).
+`FOF_SILENT`: no progress window, so a new window of the helper is a shell question. A watcher thread
+lists the helper's own visible top-level windows every 10 ms while an operation runs, and the sink lists
+them again at each `PreDeleteItem` / `PostDeleteItem` (`EnumWindows`, `GetClassNameW`,
+`InternalGetWindowText`: none sends a window message, so it cannot block on the thread that shows the
+question). `PostDeleteItem`: a Recycle Bin item when `psiNewlyCreated` is set, a permanent delete when it
+is null. `FOF_NOERRORUI`: errors come back; a failure that is not the user's cancel
+(`COPYENGINE_E_USER_CANCELLED`, `ERROR_CANCELLED`) is an error (1), so a locked file after a Yes is not
+reported as a No.
 
-A progress sink and a watcher:
-
-- `PreDeleteItem` notes the transfer flags. The belt: a delete without `TSF_DELETE_RECYCLE_IF_POSSIBLE`
-  (it will not recycle) is vetoed with `E_ABORT` unless the watcher has already seen a shell question
-  (exit 2). On the runners Windows asked every question about such a delete before `PreDeleteItem`;
-  the too-big question comes after it, but there the flags still say "recycle".
-- `PostDeleteItem`: a Recycle Bin item when `psiNewlyCreated` is set, a permanent delete when it is null.
-- A watcher thread lists the helper's own visible top-level windows every 10 ms while the operation
-  runs (`EnumWindows`, `GetClassNameW`, `InternalGetWindowText`: none sends a window message, so it cannot
-  block on the thread that shows the question). A window seen = Windows asked.
-- The outcome: item gone with a bin item → 0; gone without one and a question seen → 5; gone and no
-  question → 4; still there and a question seen → 3; still there after a veto → 2; else 1.
-
-The gate (`crates/probe/tests/trash.rs`, both Windows runners): a stand-in for the user
-(`ci/answer-dialog.ps1`, UI Automation and the classic dialog controls) watches the helper's windows,
-records their text and presses No (Yes on throwaway files), once with the bin's confirmation setting
-off and once on (`ci/confirm-delete.ps1`, SHGetSetSettings). Each case must end recycled and in the bin,
-or with a Windows question answered No and the item in place; the locked file may also end with an
-error and the item in place; with the setting off, `NukeOnDelete`/`NoRecycleFiles` must end refused by
-the belt (exit 2) with the item in place, as Windows does not ask there. The Yes cases must show the
-question and only then lose the item. A permanent delete without a question fails the gate. Release
-builds print `trash` in the `version` flags only when the gate passed on both runners.
+The gate (`crates/probe/tests/trash.rs`, verdict in `tests/gate/mod.rs`, both Windows runners): a
+stand-in for the user (`ci/answer-dialog.ps1`, UI Automation and the classic dialog controls) watches
+the helper's windows, records their text and presses No (Yes on throwaway files), once with the bin's
+"Display delete confirmation dialog" setting off and once on (`ci/confirm-delete.ps1`). Each case must
+end (a) recycled and found in the bin with code 0, or (b) still in place with a truthful code (3 only
+after a No to a question about deleting for good), or (c) gone with code 5 after a question about
+deleting for good (on the English runners: its text says "permanently delete") was answered Yes. Code 4
+fails. Normal file and folder must be recycled; the too-big Yes case must be deleted after the question.
+Release builds print `trash` in the `version` flags only when the gate passed on both runners; the
+`gate` job turns the run red when it did not.
 
 ## Arguments
 
@@ -165,7 +166,9 @@ Folders: `<claude>` is `CLAUDE_CONFIG_DIR`, `<codex>` is `CODEX_HOME` (empty mea
 
 - `session <pid>...` → `<pid>	<session json>`: the first of the pids, then of their descendants
   (breadth first), with a session file in `<claude>/sessions` (honours `CLAUDE_CONFIG_DIR`, which
-  `SESSION_SCRIPT` did not). Pids are plain numbers; empty or `0` are skipped.
+  `SESSION_SCRIPT` did not). Pids are plain numbers; empty or `0` are skipped. Then, always,
+  `D	<claude>`: the folder it read, so the mod reads the transcript from `<claude>/projects/<slug>/`
+  (the same folder) and not from `~/.claude`.
 - `edits <subdir|-> [<file> <offset> <cwd>]...` → `F	<file>`, `E	<ts>	<path>`, `OFF	<n>`:
   `EXTRACT_PL`. `<file>` in `F` is printed exactly as received; sub-agent files found in `<subdir>`
   are joined with the folder's own separator (as `logic.js` `joinPath`). `<offset>` is a plain number

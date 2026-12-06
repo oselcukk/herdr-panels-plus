@@ -148,21 +148,25 @@ folder there is no strip and the panel looks exactly like Herdr's own.
   environment readers in `helper/crates/probe/src/win/process.rs` are adapted from Herdr's
   `src/platform/windows.rs` (Apache-2.0; see `NOTICE.md`). Built, tested and published by
   `.github/workflows/helper.yml`:
-  - `core` (Ubuntu, macOS): `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked -p herdrplus-core`.
+  - `core` (Ubuntu, macOS): `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked -p herdrplus-core`, and the pure Delete and gate verdict tests.
   - `differential` (Ubuntu): builds `herdrplus-probe` with its Linux test host and compares its
     output against `LINUX_SCRIPT` on one fixture home (`node helper/tests/differential.mjs`).
   - `windows` (`windows-latest` x64, `windows-11-arm` arm64): builds release binaries reproducibly
-    (`+crt-static`, `/Brepro`, `--remap-path-prefix`), runs `herdrplus-core` tests, `windows`
-    integration tests (`fakecli`, including 32-bit WOW64 and x64-under-arm64 emulation), the 7-case
+    (`+crt-static`, `/Brepro`, `--remap-path-prefix`), runs `cargo clippy --all-targets -D warnings`
+    on the Windows code, `herdrplus-core` tests, `windows`
+    integration tests (`fakecli`, including 32-bit WOW64 and x64-under-arm64 emulation), the
     `trash` gate (with Windows' delete confirmation setting off and on), `bench`, an informational
     real Codex CLI check, and `node --test "tests/**/*.test.mjs"`. Produces both Delete-on
     (`--features trash`) and Delete-off builds.
+  - `gate`: fails the run when the `trash` gate or `bench` failed on either runner (the verdict is in
+    the job summary); `publish` still ships the Delete-off build then.
   - `publish` (`workflow_dispatch` on non-`main` branches): picks the Delete-on build only when the
     `trash` gate passed on both x64 and arm64 runners, writes `SHA256SUMS`, copies binaries and
     `SHA256SUMS` into `mods/{agents-plus,files-plus,changes-plus}/bin/`, attaches GitHub build
     provenance attestations (`actions/attest-build-provenance@v2`), and commits to the branch.
-  - `verify`: checks `sha256sum -c SHA256SUMS`, confirms all three `mods/*/bin/` copies match, and
-    verifies attestations with `gh attestation verify`.
+  - `verify` (`.github/scripts/verify-bins.sh`): fails when either executable or `SHA256SUMS` is
+    missing from any `mods/*/bin/`, then checks `sha256sum -c SHA256SUMS`, confirms all three copies
+    match, and verifies attestations with `gh attestation verify`.
 - No network: no `fetch`, no URLs. The only traffic is Herdr's own `exec(..., { on })` to machines
   you added, which runs over your existing ssh connection to them.
 
@@ -210,8 +214,9 @@ folder there is no strip and the panel looks exactly like Herdr's own.
     built reproducibly with `SHA256SUMS` and a GitHub build provenance attestation
     (`gh attestation verify`).
   - Status: tested on GitHub's Windows runners (`windows-latest` x64 and `windows-11-arm` arm64),
-    including 7 Recycle Bin cases (normal file/folder, too big for `MaxCapacity`, `NukeOnDelete=1`,
-    `NoRecycleFiles=1`, `\\localhost\C$` share, locked file, and Yes-answered throwaway files) run
+    including the Recycle Bin cases (normal file/folder, too big for `MaxCapacity`, `NukeOnDelete=1`,
+    `NoRecycleFiles=1`, `\\localhost\C$` share, locked file, a locked file on the share answered Yes,
+    and Yes-answered throwaway files; a Yes to "move to the Recycle Bin?" never counts as consent) run
     with Windows' delete confirmation setting both off and on; not tried by hand on a Windows 11
     desktop (for example, whether Windows' dialog comes to the front over Herdr).
 - **Remote machines**: expected to be Linux (GNU `stat -c`, `/proc`). `agents-plus` honours
@@ -231,7 +236,8 @@ folder there is no strip and the panel looks exactly like Herdr's own.
   requests, and is currently unsigned. On other machines the mods run `sh` with the Linux tools
   listed above.
 - **Files outside their folders:** they read `~/.claude` (or `CLAUDE_CONFIG_DIR` in `agents-plus`
-  on Linux, WSL, native Windows, and remote machines), `~/.codex` (or `CODEX_HOME` in `agents-plus`
+  on Linux, WSL, native Windows, and remote machines, and in project-follow on native Windows with
+  the helper), `~/.codex` (or `CODEX_HOME` in `agents-plus`
   on Linux, WSL, native Windows with the helper, and remote machines) and `~/.gemini/antigravity-cli`
   (never write). They write nothing outside Herdr's own mod state.
 - These read undocumented, internal files of Claude Code, Codex and Antigravity. They were built
@@ -265,7 +271,7 @@ folder there is no strip and the panel looks exactly like Herdr's own.
 - Rust helper tests pass: `cargo test --locked -p herdrplus-core` (in `helper/`), the Linux
   differential test (`node helper/tests/differential.mjs` against a Linux-host build of
   `herdrplus-probe`), and the Windows runner tests in `.github/workflows/helper.yml` (`windows.rs`
-  tests 1–6 and 8 with `fakecli`, the 7-case `trash.rs` gate with delete confirmation off and on,
+  tests 1–6 and 8 with `fakecli`, the `trash.rs` gate with delete confirmation off and on,
   and `bench.rs`, on both `windows-latest` x64 and `windows-11-arm` arm64).
 - `herdr-app check` passes for `mods/agents-plus`, `mods/files-plus` and `mods/changes-plus`.
 - After `layout.switch {"name":"main-plus"}` the window looks like Herdr's `main`.

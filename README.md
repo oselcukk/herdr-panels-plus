@@ -58,7 +58,8 @@ shipped layouts and mods are not touched.
   Copy path, Send to agent, New file/folder, Rename, and **Reveal in Explorer**; Codex/Antigravity
   sub-agents, CLI rows, project-follow, and Delete off) and retry the helper after 10 minutes.
   Tested on GitHub's Windows runners (`windows-latest` x64 and `windows-11-arm` arm64), including
-  7 Recycle Bin cases with Windows' delete confirmation setting both off and on; not tried by hand
+  the Recycle Bin gate cases (each must end recycled, kept, or deleted only after a Yes to Windows'
+  question about deleting it for good) with Windows' delete confirmation setting both off and on; not tried by hand
   on a Windows 11 desktop (for example, whether Windows' dialog comes to the front over Herdr).
 - **Remote machines**: expected to be Linux.
 
