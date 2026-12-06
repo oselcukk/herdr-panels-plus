@@ -19,8 +19,9 @@ export const RETRY_MS = 10 * 60000;
 const VERSION_MS = 10000;
 // Where to look, after the mod's own bin/: the other mods of the set that ship a copy.
 const SIBLINGS = ["files-plus", "agents-plus", "changes-plus"];
-// Subcommands whose exit code is an answer (§7: trash 0 recycled, 1 error, 2 refused, 4 deleted without a
-// bin item; reveal 0 or 1), not a sign of a broken helper. Every other subcommand exits 0 or the helper is off.
+// Subcommands whose exit code is an answer (helper/PROTOCOL.md: trash 0 recycled, 3 kept after the user said
+// No to Windows' question, 5 deleted after Yes, 2 refused, 1 error, 4 deleted without a question; reveal 0
+// or 1), not a sign of a broken helper. Every other subcommand exits 0 or the helper is off.
 const ANSWER_CODES = new Set(["trash", "reveal"]);
 // Subcommands whose output starts with the `V` line.
 const V_FIRST = new Set(["version", "round"]);

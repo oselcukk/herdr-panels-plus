@@ -1,6 +1,6 @@
 [package]
 name = "herdrplus-probe"
-description = "Native helper for herdr-panels-plus on Windows: process table, open files, transcripts, Codex DB, recycle-or-fail delete, reveal."
+description = "Native helper for herdr-panels-plus on Windows: process table, open files, transcripts, Codex DB, Recycle Bin delete (Windows asks before a permanent one), reveal."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

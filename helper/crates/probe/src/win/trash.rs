@@ -55,7 +55,7 @@ fn flags() -> u32 {
 
 /// The belt: `PreDeleteItem` vetoes a delete that will not recycle (no TSF_DELETE_RECYCLE_IF_POSSIBLE)
 /// while no Windows question has been seen, so a shell that skipped its question cannot delete for good.
-const BELT: bool = true;
+const BELT: bool = false;
 
 /// A window of ours that the watcher saw: when (ms after the operation started), class, title, and the
 /// texts of its child windows (classic dialogs; DirectUI dialogs keep theirs inside).

@@ -30,11 +30,60 @@ guess). Sections: `procs`, `codex-open`, `codex-db`, `agy-open`, `args`. `parseR
 
 - `round`, `session`, `edits`, `roots`, `codex-threads`, `procs`, `version`: always 0. A failure is a
   `!` line (a non-zero exit would switch the helper off for 10 minutes in the mods).
-- `trash` (design §7): **0** recycled (a Recycle Bin item was created), **2** refused because the
-  delete would be permanent (the item is left in place), **1** error (not absolute, a volume root,
-  missing, locked, Delete off in this build, ...; the item is left in place), **4** deleted without a
-  Recycle Bin item (never expected; reported loudly). A message goes to stderr.
+- `trash` (see "Delete" below): **0** recycled (a Recycle Bin item was created); **3** Windows asked
+  before a permanent delete and the answer was No (or Cancel): left in place, not an error; **5**
+  deleted for good after Windows asked and the user said Yes; **2** refused: the delete would not have
+  recycled and Windows had not asked (the belt), left in place; **1** error (not absolute, a volume root,
+  missing, locked, Delete off in this build, ...; left in place); **4** deleted for good although no
+  Windows question was seen (never expected; reported loudly). A message goes to stderr, with the
+  shell's transfer flags, the sink's counts and every window the shell showed (class, title, texts).
 - `reveal`: 0 shown (or the `explorer.exe /select,` fallback started), 1 error (missing path).
+
+## Delete (`trash`)
+
+The rule (user's decision, 2026-12-06): Windows' own behaviour. The item goes to the Recycle Bin; when
+Windows cannot recycle it (too big for the bin, the bin off for the volume or by policy, a volume
+without a bin), Windows' own permanent-delete question asks the user and the answer decides. Never
+allowed: a permanent delete that Windows did not ask about. The mod asks its own "Move … to the Recycle
+Bin?" first, as on macOS.
+
+`IFileOperation::DeleteItem` with these operation flags:
+
+| Flag | Why |
+|---|---|
+| `FOF_ALLOWUNDO`, `FOFX_RECYCLEONDELETE` | recycle when the volume can |
+| `FOFX_ADDUNDORECORD` | Explorer's Undo knows about it |
+| `FOF_WANTNUKEWARNING` | "Send a warning if a file or folder is being destroyed during a delete operation rather than recycled" ([SetOperationFlags](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags)) |
+| `FOF_SILENT` | no progress window, so any new window of the helper is a shell question (the watcher below) |
+| `FOF_NOERRORUI` | errors (a locked file) come back as an exit code; the mod shows them |
+| `FOFX_EARLYFAILURE` | stop at the first error |
+
+**Not** `FOF_NOCONFIRMATION`: Microsoft says `FOF_WANTNUKEWARNING` only "partially overrides" it, and
+on the CI runners (run 47597403300, both architectures) it did: with both flags Windows asked for the
+too-big case ("This file is too big to recycle. Do you want to permanently delete it?") but deleted for
+good without a question with `NukeOnDelete=1`, `NoRecycleFiles=1` and on `\\localhost\C$`. Without it
+Windows asks its permanent-delete question in those cases too; its "move to the Recycle Bin?" question
+then appears only when the user turned on the bin's "Display delete confirmation dialog" (off by default
+on Windows 10 and 11), which is Explorer's behaviour as well.
+
+A progress sink and a watcher:
+
+- `PreDeleteItem` notes the transfer flags. The belt: a delete without `TSF_DELETE_RECYCLE_IF_POSSIBLE`
+  (it will not recycle) is vetoed with `E_ABORT` unless the watcher has already seen a shell question,
+  so a shell that skips its question cannot delete for good (exit 2).
+- `PostDeleteItem`: a Recycle Bin item when `psiNewlyCreated` is set, a permanent delete when it is null.
+- A watcher thread lists the helper's own visible top-level windows every 10 ms while the operation
+  runs (`EnumWindows`, `GetClassNameW`, `InternalGetWindowText`: none sends a window message, so it cannot
+  block on the thread that shows the question). A window seen = Windows asked.
+- The outcome: item gone with a bin item → 0; gone without one and a question seen → 5; gone and no
+  question → 4; still there and a question seen → 3; still there after a veto → 2; else 1.
+
+The gate (`crates/probe/tests/trash.rs`, both Windows runners): a stand-in for the user
+(`ci/answer-dialog.ps1`, UI Automation and the classic dialog controls) watches the helper's windows,
+records their text and presses No (Yes on two throwaway files). Each case must end recycled and in the
+bin, or with a Windows question answered No and the item in place; the Yes cases must show the
+question and only then lose the item. A permanent delete without a question fails the gate. Release
+builds print `trash` in the `version` flags only when the gate passed on both runners.
 
 ## Arguments
 
@@ -84,7 +133,9 @@ script prints for a missing `/proc/<pid>/environ`.
   bundled SQLite (WAL read), columns `id name cwd created path nick apath model effort parent`.
   A missing or unreadable DB is `!	codex-db` and no `Q`.
   Values are as the DB holds them: the real Codex CLI on the Windows runner stored `cwd` as
-  `\\?\D:\...` (extended-length prefix) and `rollout_path` as `D:\...`; compare through a canonical form.
+  `\\?\D:\...` (extended-length prefix) and `rollout_path` as `D:\...`; compare through a canonical form
+  (the mods: `logic.js` `plainPath`/`pathKey`, `agents-plus/platform.js` `cwdKey`, which drop `\\?\` and
+  turn `\\?\UNC\s\x` into `\\s\x`).
 - `W	<path>	<mtime>	<event>`: per row, `path` exactly as the DB holds it (not JSON-escaped).
 - `D G S U T`: Antigravity, as the script; candidates are `<agy>/conversations/<id>.db` files and
   `<agy>/brain/<id>` folders (a folder is opened with `FILE_FLAG_BACKUP_SEMANTICS`).

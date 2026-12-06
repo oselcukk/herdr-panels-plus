@@ -218,6 +218,97 @@ fn judge_yes(case: &str, item: &Path, r: &Trashed, bad: &mut Vec<String>, table:
     }
 }
 
+/// The bin's "Display delete confirmation dialog" setting (`ci/confirm-delete.ps1`): `on`, `off`, or ""
+/// to read it. Returns the script's "CONFIRM was=.. now=.." line.
+fn confirm(set: &str) -> String {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("ci").join("confirm-delete.ps1");
+    let mut c = Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script);
+    if !set.is_empty() {
+        c.args(["-Set", set]);
+    }
+    let o = c.output().unwrap();
+    let s = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string();
+    eprintln!("RESULT: bin confirmation setting {set:?}: {s}");
+    s
+}
+
+/// Every case once, with the bin's confirmation setting `setting` ("off": Windows' default; "on").
+fn pass(setting: &str, d: &Path, key: &str, bad: &mut Vec<String>, table: &mut Vec<String>) {
+    let pol = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
+    let got = confirm(setting);
+    if !got.contains(&format!("now={setting}")) {
+        bad.push(format!("could not set the bin's confirmation setting to {setting}: {got}"));
+        return;
+    }
+    let c = |case: &str| format!("{case} [confirmation {setting}]");
+    let n = |name: &str| format!("{setting}-{name}");
+
+    // 1. A normal file and a folder go to the bin. Should Windows ask "move to the Recycle Bin?" (the
+    // setting on), the answer is Yes, and the item must then be in the bin.
+    let f = item(d, &n("hp-normal-ü.txt"), 100);
+    let r = trash_answering(&f, "Yes");
+    judge(&c("normal file"), &f, &r, false, bad, table);
+    let folder = d.join(n("hp-folder"));
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    std::fs::write(folder.join("sub").join("a.txt"), "a").unwrap();
+    let r = trash_answering(&folder, "Yes");
+    judge(&c("folder"), &folder, &r, false, bad, table);
+    empty_bin();
+
+    // 2. Larger than the bin may hold (MaxCapacity in MB): the case that was deleted silently before.
+    let f = item(d, &n("hp-big.bin"), 8 * 1024 * 1024);
+    let r = with_dword(key, "MaxCapacity", 1, || trash_answering(&f, "No"));
+    judge(&c("MaxCapacity=1MB, 8MB item"), &f, &r, false, bad, table);
+
+    // 3. Bin disabled for the volume.
+    let f = item(d, &n("hp-nuke.txt"), 100);
+    let r = with_dword(key, "NukeOnDelete", 1, || trash_answering(&f, "No"));
+    judge(&c("NukeOnDelete=1"), &f, &r, false, bad, table);
+
+    // 4. Bin disabled by policy.
+    let f = item(d, &n("hp-policy.txt"), 100);
+    let r = with_dword(pol, "NoRecycleFiles", 1, || trash_answering(&f, "No"));
+    judge(&c("NoRecycleFiles=1"), &f, &r, false, bad, table);
+
+    // 5. A volume without a bin: the same file through \\localhost\<drive>$.
+    let f = item(d, &n("hp-unc.txt"), 100);
+    let s = f.display().to_string();
+    let unc = PathBuf::from(format!("\\\\localhost\\{}${}", &s[..1], &s[2..]));
+    if unc.exists() {
+        let r = trash_answering(&unc, "No");
+        judge(&c("\\\\localhost\\C$ share"), &f, &r, false, bad, table);
+    } else {
+        eprintln!("RISK: {} not reachable (admin share off?): case not run", unc.display());
+        bad.push("UNC case could not run".into());
+    }
+
+    // 6. A locked file (open without sharing).
+    let f = item(d, &n("hp-locked.txt"), 100);
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&f).unwrap()
+    };
+    let r = trash_answering(&f, "No");
+    drop(lock);
+    judge(&c("locked file"), &f, &r, true, bad, table);
+
+    // 7. The question gates the delete: throwaway files answered Yes.
+    let f = item(d, &n("hp-yes-nuke.txt"), 100);
+    let r = with_dword(key, "NukeOnDelete", 1, || trash_answering(&f, "Yes"));
+    judge_yes(&c("Yes on NukeOnDelete=1 (throwaway)"), &f, &r, bad, table);
+    let f = item(d, &n("hp-yes-big.bin"), 8 * 1024 * 1024);
+    let r = with_dword(key, "MaxCapacity", 1, || trash_answering(&f, "Yes"));
+    judge_yes(&c("Yes on MaxCapacity=1MB (throwaway)"), &f, &r, bad, table);
+    let f = item(d, &n("hp-yes-unc.txt"), 100);
+    let s = f.display().to_string();
+    let unc = PathBuf::from(format!("\\\\localhost\\{}${}", &s[..1], &s[2..]));
+    if unc.exists() {
+        let r = trash_answering(&unc, "Yes");
+        judge_yes(&c("Yes on \\\\localhost\\C$ (throwaway)"), &f, &r, bad, table);
+    }
+}
+
 #[test]
 fn trash_cases() {
     empty_bin();
@@ -225,66 +316,13 @@ fn trash_cases() {
     let mut table: Vec<String> = Vec::new();
     let d = tmp("trash");
     let key = volume_key(&d);
-    let pol = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
+    let before = confirm("");
+    let was_on = before.contains("was=on");
+    pass("off", &d, &key, &mut bad, &mut table);
+    pass("on", &d, &key, &mut bad, &mut table);
+    confirm(if was_on { "on" } else { "off" });
 
-    // 1. A normal file and a folder go to the bin. Should Windows ask "move to the Recycle Bin?" (the bin's
-    // own confirmation setting), the answer is Yes, and the item must then be in the bin.
-    let f = item(&d, "hp-normal-ü.txt", 100);
-    let r = trash_answering(&f, "Yes");
-    judge("normal file", &f, &r, false, &mut bad, &mut table);
-    let folder = d.join("hp-folder");
-    std::fs::create_dir_all(folder.join("sub")).unwrap();
-    std::fs::write(folder.join("sub").join("a.txt"), "a").unwrap();
-    let r = trash_answering(&folder, "Yes");
-    judge("folder", &folder, &r, false, &mut bad, &mut table);
-    empty_bin();
-
-    // 2. Larger than the bin may hold (MaxCapacity in MB): the case that was deleted silently before.
-    let f = item(&d, "hp-big.bin", 8 * 1024 * 1024);
-    let r = with_dword(&key, "MaxCapacity", 1, || trash_answering(&f, "No"));
-    judge("MaxCapacity=1MB, 8MB item", &f, &r, false, &mut bad, &mut table);
-
-    // 3. Bin disabled for the volume.
-    let f = item(&d, "hp-nuke.txt", 100);
-    let r = with_dword(&key, "NukeOnDelete", 1, || trash_answering(&f, "No"));
-    judge("NukeOnDelete=1", &f, &r, false, &mut bad, &mut table);
-
-    // 4. Bin disabled by policy.
-    let f = item(&d, "hp-policy.txt", 100);
-    let r = with_dword(pol, "NoRecycleFiles", 1, || trash_answering(&f, "No"));
-    judge("NoRecycleFiles=1", &f, &r, false, &mut bad, &mut table);
-
-    // 5. A volume without a bin: the same file through \\localhost\<drive>$.
-    let f = item(&d, "hp-unc.txt", 100);
-    let s = f.display().to_string();
-    let unc = PathBuf::from(format!("\\\\localhost\\{}${}", &s[..1], &s[2..]));
-    if unc.exists() {
-        let r = trash_answering(&unc, "No");
-        judge("\\\\localhost\\C$ share", &f, &r, false, &mut bad, &mut table);
-    } else {
-        eprintln!("RISK: {} not reachable (admin share off?): case not run", unc.display());
-        bad.push("UNC case could not run".into());
-    }
-
-    // 6. A locked file (open without sharing).
-    let f = item(&d, "hp-locked.txt", 100);
-    let lock = {
-        use std::os::windows::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&f).unwrap()
-    };
-    let r = trash_answering(&f, "No");
-    drop(lock);
-    judge("locked file", &f, &r, true, &mut bad, &mut table);
-
-    // 7. The question gates the delete: throwaway files answered Yes.
-    let f = item(&d, "hp-yes-nuke.txt", 100);
-    let r = with_dword(&key, "NukeOnDelete", 1, || trash_answering(&f, "Yes"));
-    judge_yes("Yes on NukeOnDelete=1 (throwaway)", &f, &r, &mut bad, &mut table);
-    let f = item(&d, "hp-yes-big.bin", 8 * 1024 * 1024);
-    let r = with_dword(&key, "MaxCapacity", 1, || trash_answering(&f, "Yes"));
-    judge_yes("Yes on MaxCapacity=1MB (throwaway)", &f, &r, &mut bad, &mut table);
-
-    // 8. Refused inputs.
+    // Refused inputs.
     let o = run(&["trash", &enc("C:\\")], &[], 20);
     if o.code != 1 {
         bad.push(format!("volume root: code {}", o.code));
