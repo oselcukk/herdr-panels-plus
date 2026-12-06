@@ -5,9 +5,11 @@
 //   "macos"   the original path: ps/lsof/pgrep, BSD stat, /bin/sh scripts, folder watches.
 //   "linux"   Linux, and Windows with WSL active: the same one-round shell script as another machine
 //             (LINUX_SCRIPT, GNU stat and /proc), run here, read by the same parser (parseRound).
-//   "windows" native Windows without WSL: no sh/ps/lsof/perl. Claude Code sub-agents through PowerShell
-//             (.NET file reads, Win32_Process for the session's pid) when Herdr gives the terminal's pid;
-//             Codex/Antigravity sub-agents and one-shot CLI rows are off.
+//   "windows" native Windows without WSL: no sh/ps/lsof/perl. With a usable herdrplus-probe (helper.js), the
+//             helper's `round` gives the same tagged lines as LINUX_SCRIPT and everything is on ("windows-helper"
+//             features). Without one (missing, blocked, another protocol, failing): Claude Code sub-agents through
+//             PowerShell (.NET file reads, Win32_Process for the session's pid) when Herdr gives the terminal's
+//             pid; Codex/Antigravity sub-agents and one-shot CLI rows are off.
 
 // window(), settings() -> the local mode, or null while unknown (no window: `herdr-app check`).
 export function hostMode(win, set) {
@@ -18,12 +20,26 @@ export function hostMode(win, set) {
   return null;
 }
 
-// What each local mode reads. Off is off: the poll never asks for it there.
+// What each local mode reads. Off is off: the poll never asks for it there. "windows-helper" is native
+// Windows while herdrplus-probe answers; "windows" is native Windows without it.
 export const FEATURES = {
   macos: { claudeSubs: true, codexSubs: true, agySubs: true, cliRows: true, cliOrphans: true },
   linux: { claudeSubs: true, codexSubs: true, agySubs: true, cliRows: true, cliOrphans: true },
   windows: { claudeSubs: true, codexSubs: false, agySubs: false, cliRows: false, cliOrphans: false },
+  "windows-helper": { claudeSubs: true, codexSubs: true, agySubs: true, cliRows: true, cliOrphans: true },
 };
+
+// The local mode and the helper (helper.js find(): {path, arch} or null) -> how this machine is polled:
+//   "macos"       ps/lsof/pgrep and folder watches
+//   "round"       one tagged round: LINUX_SCRIPT through sh (Linux, WSL), or herdrplus-probe round (native Windows)
+//   "powershell"  native Windows without a usable helper
+// and which FEATURES apply. The helper counts only on native Windows.
+export function localPath(mode, helper = null) {
+  if (mode === "macos") return { path: "macos", features: FEATURES.macos };
+  if (mode === "linux") return { path: "round", features: FEATURES.linux };
+  if (mode === "windows") return helper ? { path: "round", features: FEATURES["windows-helper"] } : { path: "powershell", features: FEATURES.windows };
+  return null;
+}
 
 // Claude Code's project folder name for a cwd: every character but a letter or digit becomes "-"
 // ("/Users/a/p" -> "-Users-a-p", "C:\Users\a\p" -> "C--Users-a-p").
@@ -110,6 +126,174 @@ export function lastAssistantModel(text) {
 export function etimeMs(s) {
   const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(s ?? "");
   return m ? ((+(m[1] ?? 0) * 24 + +(m[2] ?? 0)) * 3600 + +m[3] * 60 + +m[4]) * 1000 : 0;
+}
+
+// ---- a process's arguments (ps args, a LINUX_SCRIPT or herdrplus-probe P line, or Herdr's argv) ----
+
+// Flags that take a value, so the next word isn't the prompt.
+const VALUE_FLAGS = new Set(["-m", "--model", "-c", "--config", "-s", "--sandbox", "-C", "--cd", "--profile", "-i", "--image", "-o", "--output-last-message",
+  "--color", "--output-schema", "--add-dir", "--enable", "--disable", "-a", "--ask-for-approval", "--effort", "--mode", "--project", "--conversation", "-r", "--resume",
+  "--log-file", "--settings", "--json-schema", "--output-format", "--input-format", "--print-timeout", "--agent", "--session", "-f", "--file", "--format",
+  "--allowedTools", "--allowed-tools", "--disallowedTools", "--permission-mode", "--append-system-prompt", "--system-prompt", "--max-turns", "--variant", "--title",
+  "--setting-sources", "--fallback-model", "--mcp-config", "--session-id", "--agents", "--betas", "--port", "--hostname"]);
+// Launch wrappers that run a program given after their own options (or exec it in place): skipped, so
+// `caffeinate -i codex exec ...` or `timeout 600 opencode run ...` reads as the CLI itself. Per wrapper,
+// the options that take a separate value, and how many plain words (a duration) come before the program.
+// Windows' `cmd /d /s /c <command>` and `powershell|pwsh [options] -Command <command>` are read apart (afterCmd, afterPs).
+const WRAPPERS = {
+  caffeinate: { vals: ["-t", "-w"] }, nice: { vals: ["-n"] }, nohup: {}, env: { vals: ["-u", "-P", "-S", "-C", "--unset", "--chdir"], vars: true },
+  time: { vals: ["-o", "-f", "--output", "--format"] }, gtime: { vals: ["-o", "-f", "--output", "--format"] },
+  timeout: { vals: ["-s", "-k", "--signal", "--kill-after"], words: 1 }, gtimeout: { vals: ["-s", "-k", "--signal", "--kill-after"], words: 1 },
+  stdbuf: { vals: ["-i", "-o", "-e"] }, gstdbuf: { vals: ["-i", "-o", "-e"] }, unbuffer: {}, setsid: {}, chrt: { words: 1 }, ionice: { vals: ["-c", "-n"] },
+};
+
+// A program word -> its name. A POSIX word is split at "/" only, as ever. A Windows word (a backslash, a
+// quote, a drive, or an .exe/.cmd/.bat/.com end) also loses its quotes and that suffix and is lower-cased
+// (Windows names ignore case): `"C:\Program Files\nodejs\Codex.CMD"` -> "codex". herdrplus-probe already
+// gives word 0 (and an interpreter's word 1) as `C:/.../codex`; words inside a cmd/PowerShell command are raw.
+export function progName(w) {
+  const s = String(w ?? "");
+  if (!/[\\"]|^[A-Za-z]:|\.(?:exe|cmd|bat|com)["']*$/i.test(s)) return s.split("/").pop();
+  return s.replace(/^["']+|["']+$/g, "").replace(/\\/g, "/").split("/").pop().replace(/\.(?:exe|cmd|bat|com)$/i, "").toLowerCase();
+}
+
+// The command string at word i, as cmd or PowerShell reads it (in place): an argv element holding the whole
+// string (Herdr's argv) is split into words, and a quoted program path with spaces in it is joined again.
+function respread(tok, i) {
+  if (i >= tok.length) return;
+  if (/\s/.test(tok[i].trim())) tok.splice(i, 1, ...tok[i].trim().split(/\s+/));
+  // PowerShell's call operator glued to the program (`&'C:\...'`, `"&'C:\...'"`) goes; a word that was only it too.
+  tok[i] = tok[i].replace(/^(["']*)&/, "$1");
+  if (/^["']*$/.test(tok[i]) && i + 1 < tok.length) { tok.splice(i, 1); return respread(tok, i); }
+  const lead = /^["']+/.exec(tok[i])?.[0];
+  if (!lead) return;
+  const q = lead[lead.length - 1];
+  if (tok[i].slice(lead.length).includes(q)) return;
+  for (let j = i + 1; j < tok.length && j < i + 16; j++) {
+    if (tok[j].includes(q)) { tok.splice(i, j - i + 1, tok.slice(i, j + 1).join(" ")); return; }
+  }
+}
+
+// cmd's switches (/d /s /q /e:on ...) up to /c or /k: the index of the command after it, or tok.length
+// (an interactive cmd runs no program).
+function afterCmd(tok, i) {
+  for (; i < tok.length; i++) {
+    if (/^\/[ck]$/i.test(tok[i])) {
+      respread(tok, ++i);
+      if (/^call$/i.test(tok[i] ?? "")) respread(tok, ++i);
+      return i;
+    }
+    if (!/^\/[a-z](?::\S*)?$/i.test(tok[i])) break;
+  }
+  return tok.length;
+}
+
+// PowerShell's parameters (any unambiguous prefix) up to -Command, or up to the first plain word: the index
+// of the command, past a call operator (`& 'C:\...\codex.exe' exec ...`). -File and -EncodedCommand run no
+// readable program: tok.length.
+const PS_VALUE = ["-executionpolicy", "-workingdirectory", "-windowstyle", "-outputformat", "-inputformat", "-configurationname", "-settingsfile", "-psconsolefile", "-version", "-custompipename"];
+const PS_VALUE_SHORT = new Set(["-ep", "-ex", "-wd", "-w", "-o", "-of", "-if", "-v"]);
+function afterPs(tok, i) {
+  for (; i < tok.length; i++) {
+    const a = tok[i].toLowerCase();
+    if (a === "-c" || (a.length >= 4 && "-command".startsWith(a))) { i++; break; }
+    if (a === "-f" || a === "-e" || a === "-ec" || (a.length >= 3 && ("-file".startsWith(a) || "-encodedcommand".startsWith(a)))) return tok.length;
+    if (!a.startsWith("-")) break;
+    if (PS_VALUE_SHORT.has(a) || (a.length >= 4 && PS_VALUE.some((n) => n.startsWith(a)))) i++;
+  }
+  respread(tok, i);
+  while (tok[i] === "&" || tok[i] === ".") respread(tok, ++i);
+  return i;
+}
+
+const SHELLS = new Set(["cmd", "powershell", "pwsh"]);
+
+// Index of the program word after any launch wrappers (and a node/bun/deno interpreter) at `i`. A Windows
+// command string after cmd /c or powershell -Command is re-split in `tok` itself.
+export function skipWrappers(tok, i = 0) {
+  for (let n = 0; n < 8 && i < tok.length; n++) {
+    const base = progName(tok[i]);
+    // Windows shells by any case (`CMD`, `PowerShell`): only Windows has them under these names.
+    const sh = base.toLowerCase();
+    if (sh === "cmd") { i = afterCmd(tok, i + 1); continue; }
+    if (sh === "powershell" || sh === "pwsh") { i = afterPs(tok, i + 1); continue; }
+    const w = WRAPPERS[base];
+    if (!w) break;
+    i++;
+    let words = w.words ?? 0;
+    while (i < tok.length) {
+      const a = tok[i];
+      if (a === "--") { i++; break; }
+      if (a.startsWith("-") && a.length > 1) { i += (w.vals ?? []).includes(a) ? 2 : 1; continue; }
+      if (w.vars && /^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) { i++; continue; }
+      if (words > 0) { words--; i++; continue; }
+      break;
+    }
+  }
+  if (/^(node|bun|deno)$/.test(progName(tok[i] ?? ""))) i++;
+  return i;
+}
+// ps shows a newline in an argument as `\012` (and a tab as `\011`); herdrplus-probe does the same.
+const firstLines = (s) => s.split(/\\012|\n/).map((l) => l.replace(/\\011/g, " ").trim()).filter(Boolean);
+// A one-shot agent CLI in a ps args line: codex exec, agy -p, opencode run, claude -p; also behind a launch
+// wrapper, and as the native binary's full path (`.../vendor/.../bin/codex exec`). On Windows also behind
+// cmd /c or powershell -Command, as a .exe/.cmd/.bat, and as a backslashed path.
+export function oneShot(args) {
+  const tok = String(args ?? "").trim().split(/\s+/);
+  const i = skipWrappers(tok);
+  const base = progName(tok[i] ?? "");
+  const rest = tok.slice(i + 1);
+  // Through cmd or PowerShell the words keep the command string's own quotes.
+  const shell = tok.slice(0, i).some((w) => SHELLS.has(progName(w).toLowerCase()));
+  const unq = (v) => v.replace(/^["']|["']$/g, "");
+  const printFlag = (a) => a === "-p" || a === "--print" || a === "--prompt";
+  let cli = null, words = null;
+  if (base === "codex" && rest[0] === "exec") { cli = "codex"; words = rest.slice(1); }
+  else if (base === "opencode" && rest[0] === "run") { cli = "opencode"; words = rest.slice(1); }
+  else if ((base === "agy" || base === "antigravity") && rest.some(printFlag)) { cli = "agy"; words = rest; }
+  else if (base === "claude" && rest.some(printFlag)) { cli = "claude"; words = rest; }
+  if (!cli) return null;
+  const dd = words.indexOf("--");
+  let model = argvModel(dd < 0 ? words : words.slice(0, dd)), effort = null;
+  for (let j = 0; j < words.length - 1; j++) {
+    if (words[j] === "--") break;
+    if (words[j] !== "-c" && words[j] !== "--config") continue;
+    const kv = words[j + 1];
+    if (!model && /^model=/.test(kv)) model = unq(kv.slice(6));
+    if (/^model_reasoning_effort=/.test(kv)) effort = unq(kv.slice(23));
+  }
+  for (let j = 0; j < words.length - 1 && !effort; j++) {
+    if (words[j] === "--") break;
+    if (words[j] === "--effort") effort = words[j + 1];
+    else if (words[j].startsWith("--effort=")) effort = words[j].slice(9);
+  }
+  if (shell) { model = model && unq(model); effort = effort && unq(effort); }
+  // The prompt: words that are neither flags nor flag values; after `--`, everything.
+  const prompt = [];
+  for (let j = 0; j < words.length; j++) {
+    const w = words[j];
+    if (w === "--") { prompt.push(...words.slice(j + 1)); break; }
+    if (w.startsWith("-") && w.length > 1) { if (VALUE_FLAGS.has(w)) j++; continue; }
+    if (w === "resume" && !prompt.length && cli === "codex") continue;
+    prompt.push(w);
+  }
+  // One short line: the prompt's first line; a lone `$skill` line (`$imagegen`) keeps the line after it.
+  const lines = firstLines(prompt.join(" "));
+  let task = lines[0] ?? "";
+  if (/^\$[\w-]+$/.test(task) && lines[1]) task = `${task} · ${lines[1]}`;
+  task = task.replace(/\s+/g, " ").trim();
+  if (shell) task = task.replace(/^["']+|["']+$/g, "").trim();
+  return { cli, model, effort, task: task.length > 70 ? task.slice(0, 69) + "…" : task };
+}
+// `-m X`, `--model X`, `--model=X` in an argv.
+export function argvModel(argv) {
+  if (!Array.isArray(argv)) return null;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if ((a === "-m" || a === "--model") && argv[i + 1]) return argv[i + 1];
+    if (typeof a === "string" && a.startsWith("--model=")) return a.slice(8);
+  }
+  return null;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

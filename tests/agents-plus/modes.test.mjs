@@ -5,26 +5,32 @@ import "./stubs/hooks.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as P from "../../mods/agents-plus/platform.js";
+// After the hooks above are registered (a static import would resolve "herdr" before they exist).
+const H = await import("../../mods/agents-plus/helper.js");
 
 globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {} };
 const SID = "8564702f-0ac0-41cb-81df-fc3e391e5d56";
 const TERM = { address: "t1", state: "live", agent: "claude", program: { key: "claude", agent: true }, title: "claude", cwd: "/p" };
 
-// A Herdr double: `win`/`set` say the platform, `exec` answers programs (throw = "not found"), `hc` answers `hc get`.
-function herdr({ win, set = {}, exec, hcGet, files = {} }) {
+// A Herdr double: `win`/`set` say the platform, `exec` answers programs (undefined = "not found"; a string is
+// stdout with code 0, an object {code, stdout}), `hc` answers `hc get` (`hcGet`: the answer, or address -> answer).
+function herdr({ win, set = {}, exec, hcGet, files = {}, terms = [TERM], app }) {
   const calls = [];
+  // main.js's helper.js is one instance for the whole file: each test starts without a helper verdict.
+  H.forget("agents-plus");
   globalThis.__herdr = {
     props: () => null, checking: () => true, window: () => (typeof win === "function" ? win() : win), settings: () => set,
     home: () => ((typeof win === "function" ? win() : win)?.platform === "windows" ? "C:\\Users\\u" : "/home/u"),
-    terminals: () => [TERM], machines: () => [], knownAgents: async () => [],
-    hc: async (args) => { calls.push(["hc", ...args]); return { code: 0, stdout: JSON.stringify(hcGet), stderr: "" }; },
+    terminals: () => terms, machines: () => [], knownAgents: async () => [],
+    ...(app ? { appHome: () => app } : {}),
+    hc: async (args) => { calls.push(["hc", ...args]); return { code: 0, stdout: JSON.stringify(typeof hcGet === "function" ? hcGet(args[1]) : hcGet), stderr: "" }; },
     readTextFile: async (p) => { calls.push(["read", p]); return files[p.replace(/\\/g, "/")] ?? null; },
     watchFolder: () => { calls.push(["watch"]); const p = new Promise(() => {}); p.cancel = () => {}; return p; },
     exec: async (cmd, args = [], opt) => {
       calls.push([cmd, ...args]);
       const r = exec(cmd, args, opt);
       if (r === undefined) throw new Error(`cannot start ${cmd}: program not found`);
-      return { code: 0, stdout: r, stderr: "" };
+      return typeof r === "object" ? { code: 0, stderr: "", ...r } : { code: 0, stdout: r, stderr: "" };
     },
   };
   return calls;
@@ -253,4 +259,176 @@ test("native Windows: hc get once per terminal; a gone Claude process hides its 
   await poll();
   await poll();
   assert.equal(hcGets(), first + 1);
+});
+
+// ---- native Windows with herdrplus-probe (helper.js): exec answers with recorded helper output ----
+const APP = "C:\\Users\\u\\.config\\herdr-app";
+const PROBE = `${APP}\\mods\\agents-plus\\bin\\herdrplus-probe-x64.exe`;
+const V1 = "V\t1\t0.1.0\tx64\n";
+const PARENT = "aaaaaaaa-0000-4000-8000-000000000001", CHILD = "aaaaaaaa-0000-4000-8000-000000000002";
+const CONV = "bbbbbbbb-0000-4000-8000-000000000001", SUBCONV = "bbbbbbbb-0000-4000-8000-000000000002";
+const WTERMS = [
+  { ...TERM, cwd: "C:\\p" },
+  { address: "t2", state: "live", agent: "codex", program: { key: "codex", agent: true }, title: "Fix login | codex", cwd: "C:\\p" },
+  { address: "t3", state: "live", agent: "antigravity", program: { key: "antigravity", agent: true }, title: "agy", cwd: "C:\\p" },
+];
+const WPIDS = { t1: 100, t2: 600, t3: 700 };
+// A Windows round as herdrplus-probe prints it (P word 0 normalised per design §1; cmd's command string raw).
+function winRound(args) {
+  const nowS = Math.floor(Date.now() / 1000);
+  const out = [
+    "V\t1\t0.1.0\tx64",
+    "P 100 4 01:00 C:/Program_Files/PowerShell/7/pwsh -NoLogo",
+    "P 200 100 00:30 C:/Users/u/.local/bin/claude",
+    'P 300 200 00:10 C:/WINDOWS/system32/cmd /d /s /c ""C:\\Users\\u\\AppData\\Roaming\\npm\\codex.cmd" exec -m gpt-6.2 "review the diff""',
+    "P 301 300 00:10 C:/Program_Files/nodejs/node C:/Users/u/AppData/Roaming/npm/node_modules/@openai/codex/bin/codex exec -m gpt-6.2 review the diff",
+    "P 500 0 00:20 C:/Users/u/.local/bin/claude -p summarise\\012the log",
+    "P 600 4 02:00 C:/Program_Files/PowerShell/7/pwsh -NoLogo",
+    "P 601 600 01:50 C:/Users/u/AppData/Roaming/npm/node_modules/@openai/codex/vendor/x86_64-pc-windows-msvc/codex/codex",
+    "P 700 4 03:00 C:/Program_Files/PowerShell/7/pwsh -NoLogo",
+    "P 701 700 02:50 C:/Users/u/AppData/Local/Programs/agy/agy",
+    `C\t200\t{"pid":200,"sessionId":"${SID}","cwd":"C:\\\\p"}`,
+    'K\tcodex\tmodel = "gpt-6.2-astra"',
+    "K\tagy\t",
+    "!\tsection\ta failed section is reported and left out",
+  ];
+  // Sub-agents every round; notes and model from the start (later rounds: nothing new, the same model key).
+  if (args.some((a) => a.startsWith(`C:C--p:${SID}:`))) out.push(`A\t${SID}\tagent-a1\t1796513000 1796513100\t{"agentType":"Explore","description":"Scan the repo"}`, `Z\t${SID}`);
+  if (args.includes(`C:C--p:${SID}:0`)) out.push(`O\t${SID}\t77`, `M\t${SID}\tclaude-opus-5-5\t77-1796513100`);
+  else if (args.some((a) => a.startsWith(`C:C--p:${SID}:`))) out.push(`O\t${SID}\t0`);
+  if (args.includes("E:500")) out.push("E\t500\tt1");
+  if (args.includes("X:601")) {
+    const rows = [
+      { id: PARENT, name: "Fix login", cwd: "C:/p", created: 1, path: `C:\\Users\\u\\.codex\\sessions\\rollout-${PARENT}.jsonl`, nick: null, apath: null, model: "gpt-6.2", effort: null, parent: null },
+      { id: CHILD, name: null, cwd: "C:/p", created: 2, path: `C:\\Users\\u\\.codex\\sessions\\rollout-${CHILD}.jsonl`, nick: "Pascal", apath: "/root/reviewer", model: "gpt-6.2", effort: "high", parent: PARENT },
+    ];
+    out.push(`F\t${PARENT}`, `Q\t${JSON.stringify(rows)}`, `W\t${rows[1].path}\t${nowS}\t"type":"task_started"`);
+  }
+  if (args.includes("G:701")) {
+    out.push(`D\t701\t${CONV}`, `G\t${CONV}\t${nowS - 100} ${nowS}`,
+      `S\t${CONV}\t{"conversationId":"${SUBCONV}","subagentDescriptor":{"role":"Researcher","typeName":"research"}}`,
+      `G\t${SUBCONV}\t${nowS - 50} ${nowS}`, `U\t${SUBCONV}\t${nowS}`, `T\t${SUBCONV}\t{"type":"USER_INPUT","content":"content=find the docs"}`);
+  }
+  return out.join("\n") + "\n";
+}
+// exec for a Windows machine with the helper; `round` decides the round's answer (default: winRound).
+function winHelper(state = {}) {
+  return (cmd, args) => {
+    if (cmd !== PROBE) return state.ps ? state.ps(cmd, args) : undefined;
+    if (state.gone) return undefined;
+    if (args[0] === "version") return state.version ?? V1;
+    if (args[0] === "round") return state.round ? state.round(args.slice(1)) : winRound(args.slice(1));
+    return undefined;
+  };
+}
+const rowsOf = (v, a) => v.virtual(a, Date.now()).map((r) => [r.src, r.name]);
+
+test("native Windows with the helper: one round gives Claude, Codex and Antigravity sub-agents, one-shot and orphan CLI rows", async () => {
+  const calls = herdr({ win: { platform: "windows" }, app: APP, terms: WTERMS, hcGet: (a) => ({ pid: WPIDS[a], created_ms: 0, cwd: "C:\\p" }), exec: winHelper() });
+  const { v, poll } = await view();
+  for (let i = 0; i < 3; i++) await poll();
+  const used = new Set(calls.map((c) => c[0]));
+  assert.deepEqual([...used].sort(), [PROBE, "hc"].sort(), "only the helper and hc");
+  assert.equal(calls.filter((c) => c[0] === PROBE && c[1] === "version").length, 1, "one handshake");
+  const last = calls.filter((c) => c[0] === PROBE && c[1] === "round").at(-1);
+  for (const a of [`C:C--p:${SID}:77:77-1796513100`, "X:601", "G:700", "G:701"]) assert.ok(last.includes(a), `${a} in ${last.join(" ")}`);
+  assert.ok(!last.includes("E:500"), "the orphan's terminal id is read once");
+  const inf = v.info.get("t1");
+  assert.equal(inf.claudePid, 200);
+  assert.equal(inf.model, "claude-opus-5-5");
+  assert.equal(inf.notesOff, 77);
+  assert.deepEqual(rowsOf(v, "t1"), [["claude", "Scan the repo"], ["cli", "codex exec: review the diff"], ["cli", "claude -p: summarise"]]);
+  const cli = v.virtual("t1", Date.now()).find((r) => r.src === "cli" && r.cli === "codex");
+  assert.equal(cli.pid, 300, "cmd's codex.cmd and its node child are one run");
+  assert.equal(cli.model, "gpt-6.2");
+  assert.deepEqual(rowsOf(v, "t2"), [["codex", "reviewer"]]);
+  assert.equal(v.info.get("t2").model, "gpt-6.2-astra");
+  assert.deepEqual(rowsOf(v, "t3"), [["agy", "Researcher"]]);
+  assert.equal(v.watches.size, 0, "no folder watch on the round path");
+});
+
+test("native Windows, helper missing, blocked or another protocol: today's PowerShell path, looked for again after 10 minutes", async () => {
+  for (const state of [{ gone: true }, { version: "V\t2\t9.0.0\tx64\n" }, { version: { code: 1, stdout: "" } }]) {
+    const ps = (cmd, args) => {
+      if (cmd !== "powershell") return undefined;
+      const s = args[3] ?? "";
+      if (s.includes(P.WIN_SESSIONS)) return "100\t200\r\n";
+      if (s.includes(P.WIN_SUBS)) return 'agent-a1\t1796513000 1796513100\t{"agentType":"Explore","description":"Scan the repo"}\n';
+      if (s.includes(P.WIN_NOTES)) return "OFF\t10\n";
+      return "";
+    };
+    const calls = herdr({
+      win: { platform: "windows" }, app: APP, hcGet: { pid: 100, created_ms: 0, cwd: "C:\\p" },
+      files: { "C:/Users/u/.claude/sessions/200.json": JSON.stringify({ sessionId: SID, cwd: "C:\\p" }) },
+      exec: winHelper({ ...state, ps }),
+    });
+    const { v, poll } = await view();
+    await poll();
+    await poll();
+    const probes = calls.filter((c) => String(c[0]).includes("herdrplus-probe"));
+    assert.ok(probes.every((c) => c[1] === "version"), "never a round");
+    // Own bin/ then files-plus, changes-plus; x64 then arm64: six handshakes, once.
+    assert.equal(probes.length, 6, JSON.stringify(state));
+    const used = new Set(calls.map((c) => c[0]));
+    for (const t of WIN_TOOLS) assert.ok(!used.has(t), `ran ${t}`);
+    assert.ok(used.has("powershell"));
+    assert.deepEqual(rowsOf(v, "t1"), [["claude", "Scan the repo"]]);
+    // 10 minutes later the helper is asked again.
+    const real = Date.now;
+    Date.now = () => real() + 601000;
+    try { await poll(); } finally { Date.now = real; }
+    assert.equal(calls.filter((c) => String(c[0]).includes("herdrplus-probe")).length, 12);
+  }
+});
+
+test("native Windows: a failing helper round turns it off (PowerShell next poll, clean state); 10 minutes later it is back", async () => {
+  const state = {};
+  state.ps = (cmd, args) => {
+    if (cmd !== "powershell") return undefined;
+    const s = args[3] ?? "";
+    if (s.includes(P.WIN_ALIVE)) return "100\r\n200\r\nOK\r\n";
+    if (s.includes(P.WIN_SESSIONS)) return "100\t200\r\n";
+    if (s.includes(P.WIN_SUBS)) return 'agent-a1\t1796513000 1796513100\t{"agentType":"Explore","description":"From PowerShell"}\n';
+    if (s.includes(P.WIN_NOTES)) return "OFF\t10\n";
+    return "";
+  };
+  const calls = herdr({
+    win: { platform: "windows" }, app: APP, terms: [WTERMS[0]], hcGet: { pid: 100, created_ms: 0, cwd: "C:\\p" },
+    files: { "C:/Users/u/.claude/sessions/200.json": JSON.stringify({ sessionId: SID, cwd: "C:\\p" }) },
+    exec: winHelper(state),
+  });
+  const { v, poll } = await view();
+  await poll();
+  await poll();
+  assert.deepEqual(rowsOf(v, "t1").slice(0, 1), [["claude", "Scan the repo"]]);
+  // The round exits 1: no rows rather than old ones, and the helper is off.
+  state.round = () => ({ code: 1, stdout: "" });
+  await poll();
+  assert.deepEqual(rowsOf(v, "t1"), []);
+  const before = calls.length;
+  await poll();
+  await poll();
+  const since = calls.slice(before);
+  assert.ok(since.some((c) => c[0] === "powershell"), "PowerShell path");
+  assert.ok(!since.some((c) => c[0] === PROBE), "the helper is not asked inside 10 minutes");
+  assert.deepEqual(rowsOf(v, "t1"), [["claude", "From PowerShell"]]);
+  assert.ok(v.alive, "PowerShell's liveness answer is in use");
+  // 10 minutes later: found again, the round path starts clean (no PowerShell liveness left over).
+  delete state.round;
+  const real = Date.now;
+  Date.now = () => real() + 601000;
+  try { await poll(); await poll(); } finally { Date.now = real; }
+  assert.equal(v.alive, null);
+  assert.deepEqual(rowsOf(v, "t1").slice(0, 1), [["claude", "Scan the repo"]]);
+  assert.ok(calls.at(-1)[0] === PROBE && calls.at(-1)[1] === "round");
+});
+
+test("native Windows: a round with a wrong V line is not read and turns the helper off", async () => {
+  const state = { round: () => "V\t2\t9.0.0\tx64\nP 100 4 01:00 C:/x/pwsh\n" };
+  const calls = herdr({ win: { platform: "windows" }, app: APP, terms: [WTERMS[0]], hcGet: { pid: 100, created_ms: 0, cwd: "C:\\p" }, exec: winHelper(state) });
+  const { v, poll } = await view();
+  await poll();
+  assert.equal(v.procs.size, 0, "nothing read from the wrong protocol");
+  await poll();
+  assert.equal(calls.filter((c) => c[0] === PROBE && c[1] === "round").length, 1);
 });

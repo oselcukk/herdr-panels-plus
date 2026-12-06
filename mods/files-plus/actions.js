@@ -8,6 +8,7 @@
 import { exec, focused, panes, terminals, window, settings, run } from "herdr";
 import { hostKind, baseOf, parentOf, joinPath, isAbsPath, isRootPath } from "./logic.js";
 import * as F from "./fsops.js";
+import * as H from "./helper.js";
 
 // The panel and its menu/dialog are separate copies of this mod in one VM. After a change the dialog
 // tells the panel to reload (and which folder to open, so a new item shows).
@@ -27,12 +28,25 @@ export const relative = F.relativeNative;
 const localKind = () => hostKind(window()?.platform, settings()?.wsl);
 
 // Linux / WSL: which trash and file-manager programs exist, asked once in a while (Delete and Show in
-// File Manager stay hidden until the answer says they work).
-const tools = () => globalThis[Symbol.for("herdr.plus.files.tools.v1")] ??= { list: null, at: 0, busy: 0 };
+// File Manager stay hidden until the answer says they work). Native Windows: the helper (helper.js) and
+// its version flags (Delete stays hidden until a helper built with Delete enabled answers).
+const tools = () => globalThis[Symbol.for("herdr.plus.files.tools.v1")] ??= { list: null, helper: null, flags: null, at: 0, busy: 0 };
 export function probeTools(cx) {
   const kind = localKind(), t = tools(), now = Date.now();
-  if ((kind !== "linux" && kind !== "wsl") || (t.busy && now - t.busy < 60000) || (t.list && now - t.at < 600000)) return;
+  if ((kind !== "linux" && kind !== "wsl" && kind !== "windows") || (t.busy && now - t.busy < 60000) || (t.list && now - t.at < 600000)) return;
   t.busy = now;
+  if (kind === "windows") {
+    cx.spawn(async () => {
+      try {
+        const h = await H.find("files-plus");
+        // The version flags (fsops.js helperFlags) say whether this build has Delete enabled.
+        t.flags = h ? F.helperFlags((await H.run(h, ["version"], { timeout: 10000 })).stdout) : null;
+        t.helper = h;
+      } catch { t.helper = null; t.flags = null; }
+      t.list = []; t.at = Date.now(); t.busy = 0;
+    });
+    return;
+  }
   cx.spawn(async () => {
     try {
       const r = await exec("sh", ["-c", F.PROBE_SH, "files-plus", ...F.TOOLS], { timeout: 15000 });
@@ -43,8 +57,17 @@ export function probeTools(cx) {
 }
 
 // What a target's place offers (fsops.js place): another machine gets the sh file actions only.
+// Native Windows: the helper as of now (helper.js turns one off after a failure; the menu learns it here).
+async function currentHelper() {
+  const t = tools();
+  if (!t.helper) return null;
+  const h = await H.find("files-plus").catch(() => null);
+  if (!h) { t.helper = null; t.flags = null; }
+  return h;
+}
 export function placeOf(target) {
-  return target.on ? F.place(null, []) : F.place(localKind(), tools().list ?? []);
+  const t = tools();
+  return target.on ? F.place(null, []) : F.place(localKind(), t.list ?? [], t.helper ? t.flags ?? [] : null);
 }
 
 async function checked(command, args, on, timeout = 60000) {
@@ -138,12 +161,26 @@ export async function renameEntry(target, name) {
 }
 
 // Never deletes for good: macOS's Trash (keeps "Put Back"), the freedesktop Trash on Linux/WSL (gio or
-// trash-put). Where none works, the menu has no Delete; native Windows has none (see fsops.js place()).
+// trash-put), the Recycle Bin on native Windows through the helper's `trash` (which refuses a delete that
+// would be permanent). Where none works, the menu has no Delete (see fsops.js place()).
 export async function trashEntry(target) {
   if (target.kind === "root" || !isAbsPath(target.path) || isRootPath(target.path)) throw new Error("The shown folder cannot be deleted here");
   const pl = placeOf(target);
-  if (!pl.trash || pl.ops !== "posix") throw new Error(target.on ? "Delete is only available for files on this computer"
-    : pl.ops === "windows" ? "Delete is not available on Windows" : "No trash is available here (install gio or trash-cli)");
+  if (!pl.trash) throw new Error(target.on ? "Delete is only available for files on this computer"
+    : pl.ops === "windows" ? "Delete is not available on Windows without the herdrplus-probe helper built with Delete enabled"
+    : "No trash is available here (install gio or trash-cli)");
+  if (pl.ops === "windows") {
+    const h = await currentHelper();
+    if (!h) throw new Error("Not deleted: the herdrplus-probe helper is not available right now");
+    let r;
+    // Never another way to delete: a helper that fails leaves the item alone.
+    try { r = await H.run(h, ["trash", H.enc(target.path)], { timeout: 120000 }); }
+    catch (e) { throw new Error(`Not deleted: the Recycle Bin helper did not run (${e?.message ?? e}); nothing else was tried`); }
+    if (r.code !== 0) throw new Error(F.trashRefusal(r.code, r.stderr?.trim() || r.stdout?.trim()));
+    if (await exists(target.path, null, pl.ops).catch(() => false)) throw new Error(`It is still there: ${pl.trash.bin} refused it`);
+    changed(null, target.path);
+    return;
+  }
   await sh(pl.kind === "macos" ? F.MAC_TRASH_SH : F.LINUX_TRASH_SH, [target.path], null);
   if (await exists(target.path, null, pl.ops)) throw new Error(`It is still there: ${pl.trash.bin} refused it`);
   changed(null, target.path);
@@ -153,7 +190,13 @@ export async function reveal(target) {
   const pl = placeOf(target);
   if (!pl.reveal) throw new Error("Reveal is only available for files on this computer");
   if (pl.kind === "macos") await checked("open", ["-R", target.path], null);
-  else if (pl.kind === "windows") await ps(F.WIN.reveal(target.path));
+  else if (pl.kind === "windows") {
+    // The helper selects the item through the shell API (the path never crosses a command line); without
+    // it, or when it fails, Explorer through PowerShell as before.
+    const h = await currentHelper();
+    const r = h ? await H.run(h, ["reveal", H.enc(target.path)], { timeout: 15000 }).catch(() => null) : null;
+    if (r?.code !== 0) await ps(F.WIN.reveal(target.path));
+  }
   else if (pl.kind === "wsl") {
     // The distro's path as Windows sees it (\\wsl.localhost\... or C:\...), shown by Explorer.
     const w = F.wslPathOut((await checked("wslpath", ["-w", target.path], null)).stdout);

@@ -1,16 +1,26 @@
 // files-plus / changes-plus: pure rules for the "Project" tab (no host calls; node can import this for tests).
 // Kept byte-identical in mods/files-plus/ and mods/changes-plus/: a mod cannot import from another mod's folder.
 
-// `child` lies inside `dir` (or is it).
-export const inside = (child, dir) => Boolean(child && dir) && (child === dir || child.startsWith(dir.endsWith("/") ? dir : dir + "/"));
+// `child` lies inside `dir` (or is it). Two Windows paths compare without case and with either separator
+// (relPath); POSIX paths compare exactly.
+export const inside = (child, dir) => Boolean(child && dir)
+  && (winPath(child) && winPath(dir) ? relPath(dir, child) !== null : child === dir || child.startsWith(dir.endsWith("/") ? dir : dir + "/"));
 
-const norm = (p) => p.replace(/\/+$/, "") || "/";
+// One spelling per place: POSIX loses trailing slashes; Windows paths get "\\", an upper-case drive letter
+// and no trailing separator (C:\x, C:\, \\server\share\x), so they stay Windows paths (winPath).
+const norm = (p) => (winPath(p) ? pathKey(p).replace(/\//g, "\\") : p.replace(/\/+$/, "") || "/");
+// The same place: Windows paths without case, POSIX paths exactly.
+export const samePath = (a, b) => (winPath(a) && winPath(b) ? pathKey(a).toLowerCase() === pathKey(b).toLowerCase() : a === b);
+const same = (a, b) => samePath(norm(a), norm(b));
 
 // Every `--add-dir <path>` / `--add-dir=<path>` in an argv, made absolute against `cwd` (~ is `home`).
+// On Windows (a Windows cwd or home) the result is spelled C:\x or \\server\share\x.
 export function addDirs(argv, cwd, home) {
   const out = [];
+  const win = winPath(cwd) || winPath(home);
   const take = (v) => {
     if (!v) return;
+    if (win) { const p = winAbs(v, cwd, home); if (p) out.push(p); return; }
     let p = v.startsWith("~/") || v === "~" ? (home ?? "~") + v.slice(1) : v;
     if (!p.startsWith("/")) p = `${cwd ?? ""}/${p}`;
     const parts = [];
@@ -33,10 +43,13 @@ export function addDirs(argv, cwd, home) {
 
 // The folders that count as the background for a terminal: where it opened. The home folder
 // and "/" hold every repo, so they never count (an agent opened there still finds its project).
-export const background = (dirs, home) => [...new Set(dirs.filter(Boolean).map(norm))].filter((d) => d !== "/" && d !== norm(home ?? "/"));
+// On Windows every drive root and UNC share root counts as "/".
+export const background = (dirs, home) => [...new Set(dirs.filter(Boolean).map(norm))]
+  .filter((d) => (winPath(d) ? !isRootPath(d) : d !== "/") && !same(d, home ?? "/"));
 
-// Edits ({ts, path}) that may decide the project: outside every background folder.
-export const candidates = (edits, bg) => edits.filter((e) => e.path?.startsWith("/") && !bg.some((d) => inside(e.path, d)));
+// Edits ({ts, path}) that may decide the project: absolute (POSIX "/…", Windows C:/… or UNC), outside
+// every background folder.
+export const candidates = (edits, bg) => edits.filter((e) => isAbsPath(e.path) && !bg.some((d) => inside(e.path, d)));
 
 // Sticky choice. `best` is {ts, root} of the newest edit that landed in a git repo outside the background
 // (or null); `edits` are new edits with their git roots resolved (`root` null: not in a repo). Returns
@@ -44,7 +57,7 @@ export const candidates = (edits, bg) => edits.filter((e) => e.path?.startsWith(
 export function advance(best, edits, bg) {
   let next = best;
   for (const e of edits) {
-    if (!e.root || bg.some((d) => inside(e.path, d)) || bg.includes(norm(e.root))) continue;
+    if (!e.root || bg.some((d) => inside(e.path, d)) || bg.some((d) => same(d, e.root))) continue;
     if (!next || (e.ts ?? "") >= (next.ts ?? "")) next = { ts: e.ts ?? "", root: norm(e.root) };
   }
   return next;
@@ -54,13 +67,13 @@ export function advance(best, edits, bg) {
 // outside the background, else none. Never the opening folder itself.
 export function project(best, addRoots, bg, open) {
   const pick = best?.root ?? addRoots.find((r) => r && !bg.some((d) => inside(r, d) || inside(d, r)));
-  return pick && norm(pick) !== norm(open ?? "") ? norm(pick) : null;
+  return pick && !same(pick, open ?? "") ? norm(pick) : null;
 }
 
 // Which folder the panels show for a terminal: its project unless the person picked "open" for this
 // very project (a new project drops an old pick).
 export function chosen(open, proj, pick) {
-  if (!proj || norm(proj) === norm(open ?? "")) return { cwd: open, tab: "open", two: false };
+  if (!proj || same(proj, open ?? "")) return { cwd: open, tab: "open", two: false };
   const tab = pick && pick.project === proj && pick.tab === "open" ? "open" : "project";
   return { cwd: tab === "open" ? open : proj, tab, two: true };
 }
@@ -121,6 +134,25 @@ export function parentOf(p) {
   if (isRootPath(p)) return p;
   const t = p.replace(/[\\/]+$/, ""), up = t.slice(0, Math.max(t.lastIndexOf("\\"), t.lastIndexOf("/")));
   return /^[A-Za-z]:$/.test(up) ? up + sepIn(p) : up;
+}
+// A Windows argument path made absolute against `cwd` (~ is `home`), "."/".." resolved, spelled as norm()
+// does; null when it cannot be (a relative path without a Windows cwd, or drive-relative C:x).
+function winAbs(v, cwd, home) {
+  let p = v === "~" || /^~[\\/]/.test(v) ? (home ?? "~") + v.slice(1) : v;
+  if (/^[\\/](?![\\/])/.test(p) && winPath(cwd) && /^[A-Za-z]:/.test(cwd)) p = cwd.slice(0, 2) + p; // \x: cwd's drive
+  else if (!winPath(p)) {
+    if (!winPath(cwd) || /^[A-Za-z]:(?![\\/])/.test(p)) return null; // C:x (drive-relative) is not followed
+    p = `${cwd}/${p}`;
+  }
+  const k = p.replace(/\\/g, "/"), unc = k.startsWith("//");
+  const parts = k.slice(unc ? 2 : 0).split("/"), head = unc ? parts.splice(0, 2) : parts.splice(0, 1);
+  if (head.some((x) => !x)) return null;
+  const rest = [];
+  for (const s of parts) {
+    if (!s || s === ".") continue;
+    if (s === "..") rest.pop(); else rest.push(s);
+  }
+  return norm(`${unc ? "\\\\" + head.join("/") : head[0]}/${rest.join("/")}`);
 }
 export const joinPath = (dir, name) => (dir.endsWith("/") || (winPath(dir) && dir.endsWith("\\")) ? dir + name : dir + sepIn(dir) + name);
 

@@ -5,12 +5,16 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, hc, home, readTextFile, watchFolder, checking, knownAgents, machines, settings } from "herdr";
 // What differs between macOS, Linux/WSL and native Windows, and the parsers they share.
-import { hostMode, FEATURES, slugOf, configDir, watchHits, parseSubs, applyNotes, applyNoteEvents, notesSig, lastAssistantModel, etimeMs, parseRound, LINUX_SCRIPT,
-  psArgv, WIN_SUBS, WIN_NOTES, WIN_TAIL, WIN_SESSIONS, WIN_ENV, WIN_ALIVE, parseSessionPids, parseAlive } from "./platform.js";
+import { hostMode, localPath, slugOf, configDir, watchHits, parseSubs, applyNotes, applyNoteEvents, notesSig, lastAssistantModel, etimeMs, parseRound, LINUX_SCRIPT,
+  psArgv, WIN_SUBS, WIN_NOTES, WIN_TAIL, WIN_SESSIONS, WIN_ENV, WIN_ALIVE, parseSessionPids, parseAlive, progName, skipWrappers, oneShot, argvModel } from "./platform.js";
+// herdrplus-probe, the native Windows helper: found once (version handshake), off for 10 minutes when it fails.
+import { find as findHelper, run as runHelper } from "./helper.js";
 
 // ---- agents-plus: Claude Code sub-agents (Agent tool) as virtual rows, and models ----
 // Read-only: everything below only reads ~/.claude, ~/.codex and ~/.gemini. macOS reads them here; Linux and
-// WSL through LINUX_SCRIPT (honours CLAUDE_CONFIG_DIR/CODEX_HOME); native Windows through PowerShell (platform.js).
+// WSL through LINUX_SCRIPT (honours CLAUDE_CONFIG_DIR/CODEX_HOME); native Windows through herdrplus-probe's `round`
+// (the same tagged lines), or through PowerShell (platform.js) while there is no usable helper.
+const MOD = "agents-plus";
 const CLAUDE = `${home()}/.claude`;
 const CODEX = `${home()}/.codex`;
 const AGY = `${home()}/.gemini/antigravity-cli`;
@@ -45,88 +49,6 @@ const kindOf = (k) => {
   return k.program?.agent ? "agent" : null;
 };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-// Flags that take a value, so the next word isn't the prompt.
-const VALUE_FLAGS = new Set(["-m", "--model", "-c", "--config", "-s", "--sandbox", "-C", "--cd", "--profile", "-i", "--image", "-o", "--output-last-message",
-  "--color", "--output-schema", "--add-dir", "--enable", "--disable", "-a", "--ask-for-approval", "--effort", "--mode", "--project", "--conversation", "-r", "--resume",
-  "--log-file", "--settings", "--json-schema", "--output-format", "--input-format", "--print-timeout", "--agent", "--session", "-f", "--file", "--format",
-  "--allowedTools", "--allowed-tools", "--disallowedTools", "--permission-mode", "--append-system-prompt", "--system-prompt", "--max-turns", "--variant", "--title",
-  "--setting-sources", "--fallback-model", "--mcp-config", "--session-id", "--agents", "--betas", "--port", "--hostname"]);
-// Launch wrappers that run a program given after their own options (or exec it in place): skipped, so
-// `caffeinate -i codex exec ...` or `timeout 600 opencode run ...` reads as the CLI itself. Per wrapper,
-// the options that take a separate value, and how many plain words (a duration) come before the program.
-const WRAPPERS = {
-  caffeinate: { vals: ["-t", "-w"] }, nice: { vals: ["-n"] }, nohup: {}, env: { vals: ["-u", "-P", "-S", "-C", "--unset", "--chdir"], vars: true },
-  time: { vals: ["-o", "-f", "--output", "--format"] }, gtime: { vals: ["-o", "-f", "--output", "--format"] },
-  timeout: { vals: ["-s", "-k", "--signal", "--kill-after"], words: 1 }, gtimeout: { vals: ["-s", "-k", "--signal", "--kill-after"], words: 1 },
-  stdbuf: { vals: ["-i", "-o", "-e"] }, gstdbuf: { vals: ["-i", "-o", "-e"] }, unbuffer: {}, setsid: {}, chrt: { words: 1 }, ionice: { vals: ["-c", "-n"] },
-};
-// Index of the program word after any launch wrappers (and a node/bun/deno interpreter) at `i`.
-function skipWrappers(tok, i = 0) {
-  for (let n = 0; n < 8 && i < tok.length; n++) {
-    const base = tok[i].split("/").pop();
-    const w = WRAPPERS[base];
-    if (!w) break;
-    i++;
-    let words = w.words ?? 0;
-    while (i < tok.length) {
-      const a = tok[i];
-      if (a === "--") { i++; break; }
-      if (a.startsWith("-") && a.length > 1) { i += (w.vals ?? []).includes(a) ? 2 : 1; continue; }
-      if (w.vars && /^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) { i++; continue; }
-      if (words > 0) { words--; i++; continue; }
-      break;
-    }
-  }
-  if (/(^|\/)(node|bun|deno)$/.test(tok[i] ?? "")) i++;
-  return i;
-}
-// ps shows a newline in an argument as `\012` (and a tab as `\011`).
-const firstLines = (s) => s.split(/\\012|\n/).map((l) => l.replace(/\\011/g, " ").trim()).filter(Boolean);
-// A one-shot agent CLI in a ps args line: codex exec, agy -p, opencode run, claude -p; also behind a launch
-// wrapper, and as the native binary's full path (`.../vendor/.../bin/codex exec`).
-function oneShot(args) {
-  const tok = args.trim().split(/\s+/);
-  const i = skipWrappers(tok);
-  const base = (tok[i] ?? "").split("/").pop();
-  const rest = tok.slice(i + 1);
-  const printFlag = (a) => a === "-p" || a === "--print" || a === "--prompt";
-  let cli = null, words = null;
-  if (base === "codex" && rest[0] === "exec") { cli = "codex"; words = rest.slice(1); }
-  else if (base === "opencode" && rest[0] === "run") { cli = "opencode"; words = rest.slice(1); }
-  else if ((base === "agy" || base === "antigravity") && rest.some(printFlag)) { cli = "agy"; words = rest; }
-  else if (base === "claude" && rest.some(printFlag)) { cli = "claude"; words = rest; }
-  if (!cli) return null;
-  const dd = words.indexOf("--");
-  let model = argvModel(dd < 0 ? words : words.slice(0, dd)), effort = null;
-  const unq = (v) => v.replace(/^["']|["']$/g, "");
-  for (let j = 0; j < words.length - 1; j++) {
-    if (words[j] === "--") break;
-    if (words[j] !== "-c" && words[j] !== "--config") continue;
-    const kv = words[j + 1];
-    if (!model && /^model=/.test(kv)) model = unq(kv.slice(6));
-    if (/^model_reasoning_effort=/.test(kv)) effort = unq(kv.slice(23));
-  }
-  for (let j = 0; j < words.length - 1 && !effort; j++) {
-    if (words[j] === "--") break;
-    if (words[j] === "--effort") effort = words[j + 1];
-    else if (words[j].startsWith("--effort=")) effort = words[j].slice(9);
-  }
-  // The prompt: words that are neither flags nor flag values; after `--`, everything.
-  const prompt = [];
-  for (let j = 0; j < words.length; j++) {
-    const w = words[j];
-    if (w === "--") { prompt.push(...words.slice(j + 1)); break; }
-    if (w.startsWith("-") && w.length > 1) { if (VALUE_FLAGS.has(w)) j++; continue; }
-    if (w === "resume" && !prompt.length && cli === "codex") continue;
-    prompt.push(w);
-  }
-  // One short line: the prompt's first line; a lone `$skill` line (`$imagegen`) keeps the line after it.
-  const lines = firstLines(prompt.join(" "));
-  let task = lines[0] ?? "";
-  if (/^\$[\w-]+$/.test(task) && lines[1]) task = `${task} · ${lines[1]}`;
-  task = task.replace(/\s+/g, " ").trim();
-  return { cli, model, effort, task: task.length > 70 ? task.slice(0, 69) + "…" : task };
-}
 const CLI_NAME = { codex: "codex exec", opencode: "opencode run", agy: "agy -p", claude: "claude -p" };
 // A Pheidias lane (its heighliner): `env [-u VAR]... PHEIDIAS_LANE=.. PHEIDIAS_JOB=.. [PHEIDIAS_MODE=B|C] /bin/sh -c
 // <wrapper> pheidias-lane <log> <exit> <pid> <tee> <CLI argv...>`, maybe behind hc's login shell. Herdr sees env or
@@ -141,7 +63,7 @@ function laneOf(argv) {
   const cli = argv.slice(i + 5);
   const o = oneShot(cli.join(" "));
   const j = skipWrappers(cli);
-  const kind = o?.cli ?? LANE_CLI[(cli[j] ?? "").split("/").pop()];
+  const kind = o?.cli ?? LANE_CLI[progName(cli[j] ?? "")];
   if (!kind) return null;
   const mode = argv.slice(0, i - 2).find((a) => typeof a === "string" && a.startsWith("PHEIDIAS_MODE="))?.slice(14);
   const words = cli.slice(j + 1);
@@ -172,16 +94,6 @@ function prettyModel(m) {
   r = /^deepseek-(.+)$/i.exec(s);
   if (r) return `DeepSeek ${r[1].split("-").map((w) => (/^v\d/i.test(w) ? w.toUpperCase() : cap(w))).join(" ")}`;
   return s;
-}
-// `-m X`, `--model X`, `--model=X` in an argv.
-function argvModel(argv) {
-  if (!Array.isArray(argv)) return null;
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if ((a === "-m" || a === "--model") && argv[i + 1]) return argv[i + 1];
-    if (typeof a === "string" && a.startsWith("--model=")) return a.slice(8);
-  }
-  return null;
 }
 // `dir`: Claude Code's folder here (CLAUDE, or CLAUDE_CONFIG_DIR on native Windows).
 async function readSession(dir, pid) {
@@ -392,13 +304,24 @@ export default class Agents extends View {
   async poll(cx, gen = this.gen) {
     const mode = this.mode();
     if (!mode) return;
-    // Linux/WSL: this machine is polled like another one, in one round of LINUX_SCRIPT.
-    if (mode === "linux") return this.pollLinux(cx, gen);
-    const feat = FEATURES[mode];
-    const win = mode === "windows";
-    const now = Date.now();
     const cur = () => gen === this.gen;
     const at = (st) => { if (cur()) this.stage = st; };
+    // Native Windows: herdrplus-probe when one answers its version handshake (helper.js: looked for again
+    // 10 minutes after it was missing or failed).
+    let helper = null;
+    if (mode === "windows") {
+      at("herdrplus-probe version");
+      helper = await findHelper(MOD).catch(() => null);
+      if (!cur()) return;
+    }
+    const lp = localPath(mode, helper);
+    // Between the PowerShell path and the round (a helper found, or turned off) nothing carries over.
+    if (this.pathKnown !== lp.path) { if (this.pathKnown) this.resetLocal(); this.pathKnown = lp.path; }
+    // Linux/WSL, and native Windows with the helper: this machine is polled like another one, in one round.
+    if (lp.path === "round") return this.pollLinux(cx, gen, helper);
+    const feat = lp.features;
+    const win = mode === "windows";
+    const now = Date.now();
     // Read once (Herdr's environment doesn't change while it runs), before any session; a failed read is retried later.
     if (win && now >= this.claudeDirAt) {
       this.claudeDirAt = now + 600000;
@@ -421,7 +344,7 @@ export default class Agents extends View {
       at("knownAgents");
       this.known = await knownAgents().catch(() => this.known);
     }
-    // Native Windows has no ps: no process table, so no one-shot CLI rows (cliTree finds no root).
+    // Native Windows without the helper has no ps: no process table, so no one-shot CLI rows (cliTree finds no root).
     if (feat.cliRows) {
       at("ps");
       await this.scanProcs();
@@ -494,7 +417,7 @@ export default class Agents extends View {
     if (now - this.extAt >= 8000) {
       this.extAt = now;
       const byKind = (kd) => live.filter((k) => this.info.get(k.address)?.kind === kd);
-      // Off on native Windows (no lsof): no rows rather than a guess.
+      // Off on native Windows without the helper (no lsof): no rows rather than a guess.
       const cxt = feat.codexSubs ? byKind("codex") : [], agt = feat.agySubs ? byKind("agy") : [];
       at("codex/agy sub-agents");
       if (cxt.length) await this.loadCodex(cxt, now).catch(() => {}); else this.cx.clear();
@@ -508,10 +431,20 @@ export default class Agents extends View {
     if (dirty) cx.notify();
   }
 
+  // Everything the local poll built, dropped when the local path changes (powershell <-> round).
+  resetLocal() {
+    for (const w of this.watches.values()) w.pending?.cancel();
+    this.watches.clear();
+    this.info = new Map(); this.subs = new Map(); this.procs = new Map(); this.kidsOf = new Map(); this.alive = null;
+    this.cx = new Map(); this.ag = new Map(); this.cli = new Map(); this.envOf = new Map(); this.sessions = new Map();
+    this.agyCache = new Map(); this.orphRows = null; this.sig = "";
+  }
+
   // Linux, and Windows with WSL: this machine's agent terminals in one round of LINUX_SCRIPT, run here and read
-  // as another machine's is (pollMachine with the view's own state). Polls every round: no folder watch, which
-  // Linux may reject for a large tree. `gen`: as in poll(); a superseded round changes nothing.
-  async pollLinux(cx, gen) {
+  // as another machine's is (pollMachine with the view's own state). Native Windows with `helper`: the same
+  // round from herdrplus-probe. Polls every round: no folder watch, which Linux may reject for a large tree.
+  // `gen`: as in poll(); a superseded round changes nothing.
+  async pollLinux(cx, gen, helper = null) {
     const cur = () => gen === this.gen;
     const self = this;
     const run = { get dead() { return !cur(); }, get stage() { return self.stage; }, set stage(v) { if (cur()) self.stage = v; } };
@@ -526,7 +459,7 @@ export default class Agents extends View {
     for (const w of this.watches.values()) w.pending?.cancel();
     this.watches.clear();
     const terms = terminals().filter((k) => k.state === "live" && !String(k.address).includes("/") && kindOf(k));
-    const dirty = await this.pollMachine(null, terms, run, this);
+    const dirty = await this.pollMachine(null, terms, run, this, helper);
     if (!cur()) return;
     run.stage = null;
     if (dirty) cx.notify();
@@ -925,8 +858,9 @@ export default class Agents extends View {
 
   // `run`: this round's {stage, dead}; once the loop gave up on it (dead), it changes nothing.
   // `local`: this machine on Linux/WSL (pollLinux): `on` is null, the state is the view's own (R = this),
-  // addresses have no machine prefix and LINUX_SCRIPT runs here.
-  async pollMachine(on, terms, run = { stage: null, dead: false }, local = null) {
+  // addresses have no machine prefix and LINUX_SCRIPT runs here. `helper` (with `local`, native Windows):
+  // herdrplus-probe's `round` instead of LINUX_SCRIPT; a failing helper turns itself off (helper.js run()).
+  async pollMachine(on, terms, run = { stage: null, dead: false }, local = null, helper = null) {
     let R = local ?? this.remote.get(on);
     if (!R) {
       R = { on, info: new Map(), procs: new Map(), kidsOf: new Map(), cfg: { codex: null, agy: null }, sessions: new Map(),
@@ -983,8 +917,10 @@ export default class Agents extends View {
     const orphans = this.remoteOrphans(R);
     for (const f of orphans) if (!R.envOf.has(f.key)) args.push(`E:${f.pid}`);
 
-    run.stage = local ? "linux script" : "remote script";
-    const r = await exec("sh", ["-c", LINUX_SCRIPT, "agents-plus", ...args], local ? { timeout: REMOTE_EXEC_MS } : { on, timeout: REMOTE_EXEC_MS }).catch(() => null);
+    run.stage = helper ? "herdrplus-probe round" : local ? "linux script" : "remote script";
+    const r = helper
+      ? await runHelper(helper, ["round", ...args], { timeout: REMOTE_EXEC_MS }).catch(() => null)
+      : await exec("sh", ["-c", LINUX_SCRIPT, "agents-plus", ...args], local ? { timeout: REMOTE_EXEC_MS } : { on, timeout: REMOTE_EXEC_MS }).catch(() => null);
     if (run.dead) return false;
     // Unreachable or failing: no rows rather than old ones.
     if (!r?.stdout) return this.clearRemote(R);

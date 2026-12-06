@@ -66,6 +66,36 @@ test("native Windows menu: Explorer, PowerShell ops, no Delete (the Recycle Bin 
   assert.ok(!Object.values(F.WIN).some((f) => /VisualBasic|Remove-Item|Delete(File|Directory)/.test(f("C:\\x", "y"))));
 });
 
+test("native Windows with the helper: Delete only when its version flags name \"trash\"", () => {
+  const f = { path: "C:\\r\\a.txt", kind: "file", root: "C:\\r" };
+  const on = F.place("windows", [], ["trash"]);
+  assert.deepEqual(on.trash, { go: "Move to Recycle Bin", bin: "the Recycle Bin" });
+  assert.equal(on.ops, "windows");
+  assert.deepEqual(ids(F.buildMenu(f, on, true)), ["send", "copy-path", "copy-relative", "reveal", "new-file", "new-folder", "rename", "trash"]);
+  for (const flags of [[], ["reveal"], ["Trash"], null, undefined]) assert.equal(F.place("windows", [], flags).trash, null, String(flags));
+  // The flags never reach another platform's menu.
+  assert.deepEqual(F.place("macos", [], ["trash"]), F.place("macos", []));
+  assert.deepEqual(F.place("linux", [], ["trash"]), F.place("linux", []));
+  assert.deepEqual(F.place(null, [], ["trash"]), F.place(null, []));
+});
+
+test("helper version flags and trash exit codes", () => {
+  assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\ttrash,reveal\r\nmore"), ["trash", "reveal"]);
+  assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\n"), []);
+  assert.deepEqual(F.helperFlags("nothing"), []);
+  assert.deepEqual(F.helperFlags(undefined), []);
+  // The "<feature> on|off" line form (helper/crates/probe/Cargo.toml: `version` prints "trash off").
+  assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\ntrash on\n"), ["trash"]);
+  assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\r\ntrash\ton\r\n"), ["trash"]);
+  assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\ntrash off\n"), []);
+  assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\ttrash\ntrash off\n"), []);
+  assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\ntrash maybe\n"), []);
+  assert.match(F.trashRefusal(2, ""), /^Not deleted: Windows would have deleted it for good/);
+  assert.match(F.trashRefusal(1, "locked"), /^Not deleted: the Recycle Bin refused it \(locked\)$/);
+  assert.match(F.trashRefusal(4, ""), /WITHOUT a copy in the Recycle Bin/);
+  assert.match(F.trashRefusal(9, ""), /code 9; nothing else was tried/);
+});
+
 test("wslpath output: only the line terminator goes; empty output is an error", () => {
   assert.equal(F.wslPathOut("\\\\wsl.localhost\\U\\home\\a \n"), "\\\\wsl.localhost\\U\\home\\a ");
   assert.equal(F.wslPathOut("C:\\x\\b  \r\n"), "C:\\x\\b  ");

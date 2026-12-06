@@ -47,23 +47,52 @@ export const fileUri = (p) => "file://" + String(p).split("/").map(encodeURIComp
 export const showItemsArgs = (p) => ["--session", "--print-reply", "--reply-timeout=5000", "--dest=org.freedesktop.FileManager1",
   "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", `array:string:${fileUri(p)}`, "string:"];
 
+// ---- The native Windows helper (herdrplus-probe, see helper.js) ----
+// The features its `version` output names, either as a fifth field of the V line
+// (`V\t<protocol>\t<semver>\t<arch>\t<flag>,<flag>…`) or as a line `<feature> on` / `<feature> off` (space or
+// tab). "trash": built with Delete enabled (only once the Recycle Bin tests passed on Windows). Not named, or
+// named "off": not enabled.
+export function helperFlags(stdout) {
+  const lines = String(stdout ?? "").split("\n").map((l) => l.replace(/\r$/, ""));
+  const v = lines.find((l) => l.startsWith("V\t"));
+  const flags = new Set((v?.split("\t")[4] ?? "").split(",").map((f) => f.trim()).filter(Boolean));
+  for (const l of lines) {
+    const m = /^([a-z][a-z0-9-]*)[\t ]+(on|off)\s*$/.exec(l);
+    if (m) { if (m[2] === "on") flags.add(m[1]); else flags.delete(m[1]); }
+  }
+  return [...flags];
+}
+// The helper's `trash` exit codes: 0 in the Recycle Bin, 2 refused (Windows would have deleted it for good),
+// 1 error, 4 deleted without a Recycle Bin item. Every one but 0 is a failure here; nothing else is tried.
+export function trashRefusal(code, detail) {
+  const d = String(detail ?? "").trim();
+  if (code === 2) return "Not deleted: Windows would have deleted it for good (the Recycle Bin is off, full or too small for it), so it was left in place";
+  if (code === 1) return `Not deleted: the Recycle Bin refused it${d ? ` (${d})` : ""}`;
+  if (code === 4) return `Deleted WITHOUT a copy in the Recycle Bin. This should never happen; please report it${d ? ` (${d})` : ""}`;
+  return `The Recycle Bin helper ended with code ${code}; nothing else was tried. Check whether the item is still there${d ? ` (${d})` : ""}`;
+}
+
 // ---- What this place offers ----
 // `kind`: logic.js hostKind for this computer, or null for another machine; `tools`: PROBE_SH's answer
-// (Linux/WSL). `ops`: which commands create/rename/check ("posix": sh; "windows": PowerShell).
+// (Linux/WSL); `helper`: native Windows, the found helper's version flags (helperFlags), or null without one.
+// `ops`: which commands create/rename/check ("posix": sh; "windows": PowerShell).
 // `reveal`: the menu label or null; `trash`: { go, bin } or null (Delete is hidden).
 const TRASH = { go: "Move to Trash", bin: "the Trash" };
-export function place(kind, tools) {
+const RECYCLE = { go: "Move to Recycle Bin", bin: "the Recycle Bin" };
+export function place(kind, tools, helper) {
   const has = (t) => Array.isArray(tools) && tools.includes(t);
   const linuxTrash = has("gio") || has("trash-put") ? TRASH : null;
   switch (kind) {
     case "macos": return { kind, ops: "posix", reveal: "Reveal in Finder", trash: TRASH };
     case "linux": return { kind, ops: "posix", reveal: has("dbus-send") || has("xdg-open") ? "Show in File Manager" : null, trash: linuxTrash };
     case "wsl": return { kind, ops: "posix", reveal: has("wslpath") && has("powershell.exe") ? "Reveal in Explorer" : null, trash: linuxTrash };
-    // No Delete on native Windows: every Recycle Bin call reachable from PowerShell (SHFileOperation through
+    // Delete on native Windows only through the helper, and only a helper built with Delete enabled ("trash"
+    // in its version flags): its IFileOperation call vetoes any delete that would not go to the Recycle Bin.
+    // Without it there is no Delete: every Recycle Bin call reachable from PowerShell (SHFileOperation through
     // Microsoft.VisualBasic's FileSystem) deletes for good when the bin is off or too small, either after a
-    // question (AllDialogs) or silently (OnlyErrorDialogs adds FOF_NOCONFIRMATION, "Yes to All"). Delete must
-    // never be permanent, and nothing here can make Windows refuse instead, so the menu offers none.
-    case "windows": return { kind, ops: "windows", reveal: "Reveal in Explorer", trash: null };
+    // question (AllDialogs) or silently (OnlyErrorDialogs adds FOF_NOCONFIRMATION, "Yes to All").
+    case "windows": return { kind, ops: "windows", reveal: "Reveal in Explorer",
+      trash: Array.isArray(helper) && helper.includes("trash") ? RECYCLE : null };
     default: return { kind: null, ops: "posix", reveal: null, trash: null };
   }
 }

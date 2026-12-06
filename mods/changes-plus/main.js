@@ -113,7 +113,7 @@ export default class Changes extends View {
     // A check runs init() for real: start the poll timer and the project detector only in a live window.
     if (checking()) return;
     cx.timer.every(500, cx => this.refreshIfDue(cx));
-    startDetector(cx);
+    startDetector(cx, "changes-plus");
   }
 
   refreshIfDue(cx) {

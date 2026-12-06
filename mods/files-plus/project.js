@@ -4,13 +4,16 @@
 // it works in, and publishes it with setShared("plus.projects"); the person's tab pick per terminal is
 // setShared("plus.picks"). Both panels read the same two values, so they always show the same folder.
 // Read-only towards ~/.claude and ~/.codex.
-// macOS and Linux (and Windows with WSL, where local commands run in the distro): the detector runs. Native
-// Windows has no sh or perl: it stays off there for this computer's terminals and the panels show the
-// folder the terminal opened in.
+// macOS and Linux (and Windows with WSL, where local commands run in the distro): the detector runs with sh,
+// perl, ps, lsof and sqlite3. Native Windows has none of those: there the helper (helper.js,
+// herdrplus-probe) does the same work through its session / edits / roots / codex-threads subcommands; without
+// the helper the detector stays off for this computer's terminals and the panels show the folder the
+// terminal opened in.
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { terminals, focused, panes, exec, hc, home, shared, setShared, window, settings } from "herdr";
 import * as L from "./logic.js";
+import * as P from "./helper.js";
 
 const PROJECTS = "plus.projects", PICKS = "plus.picks";
 const TICK_MS = 2500, SESSION_MS = 10000, INFO_MS = 30000;
@@ -127,14 +130,15 @@ export function tabBar(id, v, t) {
     .child(tab("project", "Project", v.project));
 }
 
-// Background work: one tick at a time across every copy of both mods.
-export function startDetector(cx) {
+// Background work: one tick at a time across every copy of both mods. `mod`: this mod's folder name
+// (where helper.js looks for the native Windows helper first).
+export function startDetector(cx, mod) {
   cx.spawn(async (cx) => {
     for (;;) {
       const s = store(), now = Date.now();
       if ((!s.running || now - s.running > 60000) && now - s.at >= TICK_MS - 100) {
         s.running = now;
-        try { await tick(s); } catch {}
+        try { await tick(s, mod); } catch {}
         s.at = Date.now();
         s.running = 0;
       }
@@ -155,7 +159,13 @@ async function homeOf(s, on) {
   return s.homes.get(k);
 }
 
-async function roots(s, on, dirs) {
+// Native Windows: the helper's spelling of a path. Its "/" form of a UNC path (//server/share) is not a
+// Windows path to logic.js, so it gets "\\" back; drive paths (C:/x) stay.
+const fromHelper = (p) => (/^\/\/[^/]/.test(p ?? "") ? p.replace(/\//g, "\\") : p);
+// A line of helper output that is not data: the handshake (V) or a failed section (!).
+const meta = (line) => line.startsWith("V\t") || line.startsWith("!\t");
+
+async function roots(s, on, dirs, h) {
   const now = Date.now(), out = new Map(), want = [];
   for (const d of new Set(dirs)) {
     const c = s.roots.get(JSON.stringify([on, d]));
@@ -164,11 +174,18 @@ async function roots(s, on, dirs) {
   }
   for (let i = 0; i < want.length; i += 40) {
     const part = want.slice(i, i + 40);
-    const r = await exec("sh", ["-c", ROOT_SCRIPT, "plus", ...part], { on }).catch(() => null);
+    const r = h ? await P.run(h, ["roots", ...part.map(P.enc)], { timeout: 30000 }).catch(() => null)
+      : await exec("sh", ["-c", ROOT_SCRIPT, "plus", ...part], { on }).catch(() => null);
     if (r?.code !== 0) continue;
     for (const line of r.stdout.split("\n")) {
-      const [d, root] = line.split("\t");
+      if (h && meta(line)) continue;
+      let [d, root] = (h ? line.replace(/\r$/, "") : line).split("\t");
       if (!d) continue;
+      if (h) {
+        // The helper may spell the folder its own way (C:/x): back to the one asked for.
+        d = part.find((x) => x === d) ?? part.find((x) => L.samePath(x, fromHelper(d))) ?? d;
+        root = root ? fromHelper(root) : root;
+      }
       out.set(d, root || null);
       s.roots.set(JSON.stringify([on, d]), { root: root || null, until: now + (root ? 600000 : 30000) });
     }
@@ -185,7 +202,7 @@ function publish(addr, value) {
   setShared(PROJECTS, next);
 }
 
-async function tick(s) {
+async function tick(s, mod) {
   const live = new Map(terminals().filter((k) => k.state === "live").map((k) => [k.address, k]));
   // Closed terminals: their state, published project and pick go.
   for (const a of [...s.terms.keys()]) if (!live.has(a)) s.terms.delete(a);
@@ -196,7 +213,9 @@ async function tick(s) {
   const addr = focusedTerminal(), k = addr ? live.get(addr) : null;
   if (!k) return;
   const kind = kindOf(k), on = machineOf(addr);
-  if (!kind || (kind === "codex" && on) || (!on && localKind() === "windows")) { publish(addr, null); return; }
+  // Native Windows: only with the helper (h); everywhere else h stays null and nothing changes.
+  const h = !on && localKind() === "windows" ? await P.find(mod) : null;
+  if (!kind || (kind === "codex" && on) || (!on && localKind() === "windows" && !h)) { publish(addr, null); return; }
   let term = s.terms.get(addr);
   if (!term || term.kind !== kind) { term = { kind, files: new Map(), best: null, infoAt: 0, sessionAt: 0 }; s.terms.set(addr, term); }
   const now = Date.now();
@@ -220,8 +239,9 @@ async function tick(s) {
   if (kind === "claude") {
     if (!term.sid || now - term.sessionAt >= SESSION_MS) {
       term.sessionAt = now;
-      const r = await exec("sh", ["-c", SESSION_SCRIPT, "plus", String(term.fg ?? ""), String(term.pid ?? "")], { on }).catch(() => null);
-      const line = (r?.stdout ?? "").split("\n").find((x) => x.includes("\t"));
+      const r = h ? await P.run(h, ["session", ...[term.fg, term.pid].filter((p) => p != null && p !== "").map(String)], { timeout: 15000 }).catch(() => null)
+        : await exec("sh", ["-c", SESSION_SCRIPT, "plus", String(term.fg ?? ""), String(term.pid ?? "")], { on }).catch(() => null);
+      const line = (r?.stdout ?? "").split("\n").find((x) => x.includes("\t") && !(h && meta(x)));
       let ses = null;
       try { ses = line ? JSON.parse(line.slice(line.indexOf("\t") + 1)) : null; } catch {}
       if (ses?.sessionId && ses.cwd) {
@@ -230,39 +250,48 @@ async function tick(s) {
       } else { term.sid = null; }
     }
     if (term.sid) {
-      const dir = `${H}/.claude/projects/${slugOf(term.scwd)}`;
-      files = [`${dir}/${term.sid}.jsonl`];
-      sub = `${dir}/${term.sid}/subagents`;
+      const dir = h ? [".claude", "projects", slugOf(term.scwd)].reduce(L.joinPath, H) : `${H}/.claude/projects/${slugOf(term.scwd)}`;
+      files = [h ? L.joinPath(dir, `${term.sid}.jsonl`) : `${dir}/${term.sid}.jsonl`];
+      sub = h ? [term.sid, "subagents"].reduce(L.joinPath, dir) : `${dir}/${term.sid}/subagents`;
       bgDirs.push(term.scwd);
     }
   } else {
-    files = await codexRollouts(s, term, k, live, H);
+    files = await codexRollouts(s, term, k, live, H, h);
   }
   const bg = L.background(bgDirs, H);
   const edits = [];
   if (files.length || sub !== "-") {
     for (const f of files) if (!term.files.has(f)) term.files.set(f, { off: -1, cwd: term.cwds?.get(f) ?? "" });
-    const args = ["-e", EXTRACT_PL, sub];
-    for (const [f, st] of term.files) args.push(f, String(st.off), st.cwd || term.cwds?.get(f) || "");
-    const r = await exec("perl", args, { on, timeout: 60000 }).catch(() => null);
+    const args = h ? ["edits", sub === "-" ? "-" : P.enc(sub)] : ["-e", EXTRACT_PL, sub];
+    for (const [f, st] of term.files) {
+      const c = st.cwd || term.cwds?.get(f) || "";
+      if (h) args.push(P.enc(f), String(st.off), P.enc(c)); else args.push(f, String(st.off), c);
+    }
+    const r = h ? await P.run(h, args, { timeout: 60000 }).catch(() => null) : await exec("perl", args, { on, timeout: 60000 }).catch(() => null);
     if (r?.code === 0) {
       let cur = null;
       for (const line of r.stdout.split("\n")) {
-        const [tag, a, b] = line.split("\t");
-        if (tag === "F") { cur = a; if (!term.files.has(cur)) term.files.set(cur, { off: -1, cwd: "" }); }
-        else if (tag === "E" && b) edits.push({ ts: a, path: b });
+        const [tag, a, b] = h ? line.replace(/\r$/, "").split("\t") : line.split("\t");
+        if (tag === "F") {
+          cur = a;
+          // The helper may spell a file it was given its own way: the key it was given under.
+          if (h && !term.files.has(cur)) cur = [...term.files.keys()].find((f) => L.samePath(f, fromHelper(a))) ?? a;
+          if (!term.files.has(cur)) term.files.set(cur, { off: -1, cwd: "" });
+        }
+        else if (tag === "E" && b) edits.push({ ts: a, path: h ? fromHelper(b) : b });
         else if (tag === "OFF" && cur) term.files.get(cur).off = Number(a) || 0;
       }
     }
   }
   const cands = L.candidates(edits, bg).sort((x, y) => (x.ts < y.ts ? -1 : x.ts > y.ts ? 1 : 0)).slice(-KEEP);
-  const dirOf = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
+  // The folder holding an edit (a POSIX path: everything before its last "/"; C:\x or C:/x too).
+  const dirOf = L.parentOf;
   if (term.addDirs?.length && !term.addRoots) {
-    const m = await roots(s, on, term.addDirs);
+    const m = await roots(s, on, term.addDirs, h);
     term.addRoots = term.addDirs.map((d) => m.get(d)).filter(Boolean);
   }
   if (cands.length) {
-    const m = await roots(s, on, cands.map((e) => dirOf(e.path)));
+    const m = await roots(s, on, cands.map((e) => dirOf(e.path)), h);
     term.best = L.advance(term.best, cands.map((e) => ({ ...e, root: m.get(dirOf(e.path)) ?? null })), bg);
   }
   publish(addr, { open: k.cwd ?? term.start, project: L.project(term.best, term.addRoots ?? [], bg, k.cwd ?? term.start) });
@@ -276,16 +305,24 @@ const SQLITE_PY = 'import sqlite3,json,sys\nc=sqlite3.connect("file:"+sys.argv[1
 // Codex (this computer only): the terminal's thread and its spawned threads' rollouts, the way agents-plus
 // maps them (the shared app-server holds every live rollout open, so: the thread named like the terminal's
 // title, else the newest root thread in its folder when it is the only codex terminal there).
-async function codexRollouts(s, term, k, live, H) {
+// Native Windows: the helper's codex-threads gives both the open rollouts ("F\t<id>") and the rows ("Q\t<json>").
+async function codexRollouts(s, term, k, live, H, h) {
+  const found = h ? await codexThreads(h) : await codexRows(H);
+  if (!found) return [];
+  return codexMapping(term, k, live, found.open, found.rows);
+}
+
+// macOS, Linux and WSL: ps, then lsof (macOS) or /proc fds, then sqlite3 (or Python's sqlite3 on Linux).
+async function codexRows(H) {
   // Anything but Linux/WSL keeps the macOS tools (ps -axo, lsof).
   const mac = localKind() !== "linux" && localKind() !== "wsl";
   const ps = await exec("ps", [mac ? "-axo" : "-eo", "pid=,args="]).catch(() => null);
   const pids = L.codexPids(ps?.stdout);
-  if (!pids.length) return [];
+  if (!pids.length) return null;
   const lo = mac ? await exec("lsof", ["-a", "-p", pids.join(","), "-Fn"]).catch(() => null)
     : await exec("sh", ["-c", FDS_SCRIPT, "plus", ...pids]).catch(() => null);
   const open = L.rolloutIds(lo?.stdout, mac);
-  if (!open.size) return [];
+  if (!open.size) return null;
   const ids = [...open].map((i) => `'${i}'`).join(",");
   const q = `with recursive tr(id) as (select id from threads where id in (${ids}) union select e.child_thread_id from thread_spawn_edges e join tr on e.parent_thread_id = tr.id)
     select t.id, t.name, t.cwd, t.created_at_ms as created, t.rollout_path as path, e.parent_thread_id as parent from threads t join tr on t.id = tr.id left join thread_spawn_edges e on e.child_thread_id = t.id`;
@@ -293,14 +330,33 @@ async function codexRollouts(s, term, k, live, H) {
   let r = await exec("sqlite3", ["-readonly", "-json", db, q]).catch(() => null);
   if (!mac && r?.code !== 0) r = await exec("python3", ["-c", SQLITE_PY, db, q]).catch(() => null);
   let rows = [];
-  try { rows = JSON.parse(r?.stdout || "[]"); } catch { return []; }
+  try { rows = JSON.parse(r?.stdout || "[]"); } catch { return null; }
+  return { open, rows };
+}
+
+async function codexThreads(h) {
+  const r = await P.run(h, ["codex-threads"], { timeout: 30000 }).catch(() => null);
+  if (r?.code !== 0) return null;
+  const open = new Set();
+  let rows = [];
+  for (const line of r.stdout.split("\n")) {
+    const l = line.replace(/\r$/, "");
+    if (l.startsWith("F\t")) open.add(l.slice(2));
+    else if (l.startsWith("Q\t")) { try { rows = JSON.parse(l.slice(2)); } catch { return null; } }
+  }
+  if (!open.size || !Array.isArray(rows)) return null;
+  for (const x of rows) if (typeof x?.cwd === "string") x.cwd = fromHelper(x.cwd);
+  return { open, rows };
+}
+
+function codexMapping(term, k, live, open, rows) {
   const tops = rows.filter((x) => !x.parent && open.has(x.id));
   const head = String(k.title ?? term.title ?? "").split(" | ")[0].trim();
   let root = head ? tops.find((x) => x.name && x.name.trim() === head) : null;
   if (!root) {
     const cwd = k.cwd;
-    const same = [...live.values()].filter((o) => kindOf(o) === "codex" && !machineOf(o.address) && o.cwd === cwd);
-    if (same.length === 1) root = tops.filter((x) => x.cwd === cwd && (x.created ?? 0) >= (term.created ?? 0) - 5000).sort((a, b) => (b.created ?? 0) - (a.created ?? 0))[0];
+    const same = [...live.values()].filter((o) => kindOf(o) === "codex" && !machineOf(o.address) && L.samePath(o.cwd, cwd));
+    if (same.length === 1) root = tops.filter((x) => L.samePath(x.cwd, cwd) && (x.created ?? 0) >= (term.created ?? 0) - 5000).sort((a, b) => (b.created ?? 0) - (a.created ?? 0))[0];
   }
   if (!root) return [];
   const byParent = new Map();

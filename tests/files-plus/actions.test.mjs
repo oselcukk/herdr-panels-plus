@@ -1,8 +1,10 @@
-// files-plus actions.js against a Herdr test double (tests/agents-plus/stubs): the commands Reveal and Delete
-// run per platform. Nothing runs on this machine: exec only records.
-import "../agents-plus/stubs/hooks.mjs";
+// files-plus actions.js against a Herdr test double (tests/shared/stubs) and a stand-in helper
+// (tests/shared/standin.mjs): the commands Reveal and Delete run per platform. Nothing runs on this machine:
+// exec only records.
+import "../shared/stubs/hooks.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { standIn, isHelper } from "../shared/standin.mjs";
 
 function herdr(win, set, answer) {
   const calls = [];
@@ -32,9 +34,138 @@ test("WSL Reveal: empty wslpath output is an error, Explorer is not started", as
   assert.ok(!calls.some((c) => c[0] === "powershell.exe"));
 });
 
-test("native Windows Delete: refused before any command runs", async () => {
+test("native Windows Delete without a helper: refused before any command runs", async () => {
   const A = await import("../../mods/files-plus/actions.js");
+  globalThis[Symbol.for("herdr.plus.files.tools.v1")] = { list: [], helper: null, flags: null, at: Date.now(), busy: 0 };
   const calls = herdr({ platform: "windows" }, {}, () => "");
   await assert.rejects(A.trashEntry({ path: "C:\\r\\a.txt", kind: "file", root: "C:\\r" }), /not available on Windows/);
   assert.deepEqual(calls, []);
+});
+
+// ---- native Windows with the helper ----
+// helper.js keeps its lookup in its module, which every copy of actions.js shares; a helper turned off stays
+// off for 10 minutes. Each setup moves the clock past that, so no test inherits another's off state.
+let fresh = 0, skew = 0;
+const realNow = Date.now;
+Date.now = () => realNow() + skew;
+async function windows(opts) {
+  skew += 11 * 60000;
+  delete globalThis[Symbol.for("herdr.plus.files.tools.v1")];
+  const s = standIn(opts);
+  globalThis.__herdr = { window: () => ({ platform: "windows" }), settings: () => ({}), appHome: () => "C:\\Users\\me\\.config\\herdr-app", exec: s.exec };
+  const n = ++fresh;
+  const A = await import(`../../mods/files-plus/actions.js?w=${n}`);
+  // Probe as main.js does when the panel opens (cx.spawn runs the task now).
+  let task;
+  A.probeTools({ spawn: (fn) => { task = fn(); } });
+  await task;
+  return { A, s };
+}
+const file = { path: "C:\\r\\it's ‘x’, ünï.txt", kind: "file", root: "C:\\r" };
+const powershells = (s) => s.calls.filter((c) => c.cmd === "powershell");
+
+test("native Windows: Delete shows only with a helper whose version names \"trash\"", async () => {
+  const { buildMenu } = await import("../../mods/files-plus/fsops.js");
+  const cases = [
+    [{ version: "V\t1\t0.3.0\tx64\ttrash\n" }, true],
+    [{ version: "V\t1\t0.3.0\tx64\treveal,trash" }, true],
+    [{ version: "V\t1\t0.3.0\tx64\ntrash on\n" }, true],
+    [{ version: "V\t1\t0.3.0\tx64\ntrash off\n" }, false],
+    [{ version: "V\t1\t0.3.0\tx64" }, false], // built without Delete
+    [{ version: "V\t1\t0.3.0\tx64\treveal" }, false],
+    [{ version: "V\t1\t0.3.0\tx64\ttrashy" }, false],
+    [{ version: "V\t2\t0.3.0\tx64\ttrash" }, false], // another protocol: no helper at all
+    [{ missing: ["x64", "arm64"] }, false],
+  ];
+  for (const [opts, shown] of cases) {
+    const { A } = await windows(opts);
+    const pl = A.placeOf(file);
+    const ids = buildMenu(file, pl, true).map((i) => i.id);
+    assert.equal(ids.includes("trash"), shown, JSON.stringify(opts));
+    assert.equal(pl.reveal, "Reveal in Explorer");
+    if (shown) assert.deepEqual(pl.trash, { go: "Move to Recycle Bin", bin: "the Recycle Bin" });
+  }
+});
+
+test("native Windows Delete: the helper's trash with the encoded path; success checks the item is gone", async () => {
+  let got = null;
+  const { A, s } = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: (a, raw) => { got = { a, raw }; return { code: 0 }; } } });
+  // The exists check after it (PowerShell: exit 1 = absent) says the item is gone.
+  let present = false;
+  globalThis.__herdr.exec = async (cmd, args, o) => (cmd === "powershell" ? (s.calls.push({ cmd, args, opts: o }), { code: present ? 0 : 1, stdout: "", stderr: "" }) : s.exec(cmd, args, o));
+  await A.trashEntry(file);
+  assert.deepEqual(got.a, [file.path]);
+  assert.match(got.raw[0], /^u:[A-Za-z0-9._-]+$/);
+  const ps = powershells(s);
+  assert.equal(ps.length, 1, "only the exists check");
+  assert.ok(!/Remove-Item|VisualBasic|Delete/.test(ps[0].args.at(-1)));
+  // Exit 0 but the item is still there: an error, not a success.
+  present = true;
+  await assert.rejects(A.trashEntry(file), /still there: the Recycle Bin refused it/);
+});
+
+test("native Windows Delete: every non-zero trash code is a refusal with its own message; nothing else is tried", async () => {
+  const cases = [
+    [2, /Windows would have deleted it for good/],
+    [1, /the Recycle Bin refused it \(access denied\)/],
+    [4, /WITHOUT a copy in the Recycle Bin/],
+    [7, /ended with code 7; nothing else was tried/],
+  ];
+  for (const [code, msg] of cases) {
+    const { A, s } = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: () => ({ code, stderr: "access denied\n" }) } });
+    await assert.rejects(A.trashEntry(file), msg, String(code));
+    const after = s.calls.filter((c) => !(isHelper(c.cmd) && ["version", "trash"].includes(c.args[0])));
+    assert.deepEqual(after, [], `code ${code}: no other command`);
+    assert.equal(s.helperCalls().filter((c) => c.args[0] === "trash").length, 1, "trash asked once");
+  }
+});
+
+test("native Windows Delete: a helper that cannot start or times out deletes nothing and tries nothing else", async () => {
+  const { A, s } = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: () => { throw new Error("timed out"); } } });
+  await assert.rejects(A.trashEntry(file), /Not deleted: the Recycle Bin helper did not run \(timed out\)/);
+  assert.ok(s.calls.every((c) => isHelper(c.cmd)));
+  // That helper is off now: the next Delete is refused before it runs.
+  const n = s.calls.length;
+  await assert.rejects(A.trashEntry(file), /not available/);
+  assert.equal(s.calls.length, n);
+});
+
+test("native Windows Delete: the shown folder and drive roots are refused before the helper runs", async () => {
+  const { A, s } = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: () => ({ code: 0 }) } });
+  await assert.rejects(A.trashEntry({ path: "C:\\r", kind: "root", root: "C:\\r" }), /cannot be deleted/);
+  await assert.rejects(A.trashEntry({ path: "C:\\", kind: "dir", root: "C:\\" }), /cannot be deleted/);
+  await assert.rejects(A.trashEntry({ path: "rel\\x", kind: "file", root: "C:\\r" }), /cannot be deleted/);
+  assert.equal(s.helperCalls().length, 0);
+});
+
+test("native Windows Reveal: the helper's reveal first; Explorer through PowerShell when it fails or is absent", async () => {
+  let r = await windows({ version: "V\t1\t0.3.0\tx64", sub: { reveal: () => ({ code: 0 }) } });
+  await r.A.reveal(file);
+  assert.deepEqual(r.s.helperCalls().map((c) => c.args[0]), ["reveal"]);
+  assert.equal(powershells(r.s).length, 0);
+  for (const opts of [
+    { version: "V\t1\t0.3.0\tx64", sub: { reveal: () => ({ code: 1, stderr: "no" }) } },
+    { version: "V\t1\t0.3.0\tx64", sub: { reveal: () => { throw new Error("blocked"); } } },
+    { missing: ["x64", "arm64"] },
+  ]) {
+    r = await windows(opts);
+    await r.A.reveal(file);
+    const ps = powershells(r.s);
+    assert.equal(ps.length, 1, JSON.stringify(opts));
+    assert.ok(ps[0].args.at(-1).includes("explorer.exe"));
+    assert.ok(ps[0].args.at(-1).includes("'C:\\r\\it''s ‘‘x’’, ünï.txt'"));
+  }
+});
+
+test("macOS / Linux / WSL: no helper is looked for", async () => {
+  for (const [win, set] of [[{ platform: "macos" }, {}], [{ platform: "linux" }, {}], [{ platform: "windows" }, { wsl: "Ubuntu" }]]) {
+    delete globalThis[Symbol.for("herdr.plus.files.tools.v1")];
+    const s = standIn({ other: () => "gio\n" });
+    globalThis.__herdr = { window: () => win, settings: () => set, appHome: () => "/x", exec: s.exec };
+    const A = await import(`../../mods/files-plus/actions.js?p=${++fresh}`);
+    let task;
+    A.probeTools({ spawn: (fn) => { task = fn(); } });
+    await task;
+    assert.ok(!s.calls.some((c) => isHelper(c.cmd)), win.platform);
+  }
 });

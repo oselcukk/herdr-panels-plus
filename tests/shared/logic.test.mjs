@@ -117,3 +117,67 @@ test("relPath: Windows paths compare without case and keep the path's spelling; 
   assert.equal(L.relPath("/Repo", "/repo/src"), null);
   assert.equal(L.relPath("/repo", "/Repo"), null);
 });
+
+// ---- Project rules on Windows paths (native Windows with the helper) ----
+
+test("inside: Windows paths without case and with either separator; POSIX exact", () => {
+  assert.ok(L.inside("C:/Repo/src/a.rs", "c:\\repo"));
+  assert.ok(L.inside("c:\\REPO", "C:/Repo/"));
+  assert.ok(L.inside("C:/x/y", "C:\\"));
+  assert.ok(!L.inside("C:/Repository/a", "C:\\Repo"));
+  assert.ok(!L.inside("D:/Repo/a", "C:\\Repo"));
+  assert.ok(L.inside("\\\\srv\\share\\Repo\\a", "\\\\SRV\\share\\repo"));
+  // POSIX unchanged: exact, case matters, "/" is everything.
+  assert.ok(L.inside("/a/b", "/a") && L.inside("/a", "/a") && L.inside("/a/b", "/"));
+  assert.ok(!L.inside("/A/b", "/a") && !L.inside("/ab", "/a") && !L.inside("", "/a") && !L.inside("/a", null));
+});
+
+test("samePath: Windows without case or separator differences; POSIX strict", () => {
+  assert.ok(L.samePath("C:/Code/App", "c:\\code\\APP"));
+  assert.ok(L.samePath("C:\\x\\", "c:/X"));
+  assert.ok(!L.samePath("C:\\x", "D:\\x"));
+  assert.ok(L.samePath("/a", "/a") && !L.samePath("/a", "/A") && !L.samePath("/a/", "/a"));
+  assert.ok(!L.samePath("C:\\x", "/x"));
+});
+
+test("background: Windows drive and share roots and the home folder (any case) never count", () => {
+  assert.deepEqual(L.background(["C:\\", "c:/Users/Me", "C:\\Users\\me\\launch\\", "C:/Users/me/launch", "\\\\srv\\share", "D:"], "C:\\Users\\me"),
+    ["C:\\Users\\me\\launch"]);
+  assert.deepEqual(L.background(["C:\\Work"], "C:\\Users\\me"), ["C:\\Work"]);
+});
+
+test("candidates: Windows absolute edits count, relative ones do not; background matched without case", () => {
+  const bg = ["C:\\Users\\me\\launch"];
+  const e = [
+    { ts: "1", path: "D:/Work/Repo/a.rs" }, { ts: "2", path: "c:/users/ME/Launch/notes.md" },
+    { ts: "3", path: "rel/x.rs" }, { ts: "4", path: "\\\\srv\\share\\r\\x" }, { ts: "5", path: "C:x" },
+  ];
+  assert.deepEqual(L.candidates(e, bg).map((x) => x.ts), ["1", "4"]);
+  // POSIX: as before, only "/…" paths.
+  assert.deepEqual(L.candidates([{ ts: "1", path: "/r/a" }, { ts: "2", path: "r/a" }, { ts: "3", path: "/w/v/x" }], ["/w/v"]).map((x) => x.ts), ["1"]);
+});
+
+test("advance / project / chosen on Windows: roots in one spelling, compared without case", () => {
+  const bg = ["C:\\Users\\me\\launch"];
+  let best = L.advance(null, [{ ts: "1", path: "D:/Work/Repo/a.rs", root: "D:/Work/Repo" }], bg);
+  assert.deepEqual(best, { ts: "1", root: "D:\\Work\\Repo" });
+  // A repo that is the background itself (other case) does not move it.
+  best = L.advance(best, [{ ts: "2", path: "C:/Users/me/Launch2/x", root: "c:/users/me/launch" }], bg);
+  assert.deepEqual(best, { ts: "1", root: "D:\\Work\\Repo" });
+  assert.equal(L.project(best, [], bg, "C:\\Users\\me\\launch"), "D:\\Work\\Repo");
+  // The project is the opening folder (other spelling): none.
+  assert.equal(L.project({ ts: "1", root: "C:\\Users\\me\\launch" }, [], [], "c:/users/me/LAUNCH/"), null);
+  // --add-dir roots outside the background.
+  assert.equal(L.project(null, ["C:/Users/me/launch/sub", "E:/Other"], bg, "C:\\Users\\me\\launch"), "E:\\Other");
+  assert.deepEqual(L.chosen("C:\\Repo", "c:/repo", null), { cwd: "C:\\Repo", tab: "open", two: false });
+  assert.deepEqual(L.chosen("C:\\Launch", "D:\\Work\\Repo", null), { cwd: "D:\\Work\\Repo", tab: "project", two: true });
+});
+
+test("addDirs on Windows: drive, ~, relative with .., drive-rooted, UNC; drive-relative C:x is skipped", () => {
+  const home = "C:\\Users\\me", cwd = "C:\\w\\v";
+  assert.deepEqual(L.addDirs(["claude", "--add-dir", "..\\x", "~\\y", "D:/z/./q/..", "\\top", "\\\\srv\\share\\r\\..\\s", "C:rel", "--add-dir=~", "--add-dir=c:\\"], cwd, home),
+    ["C:\\w\\x", "C:\\Users\\me\\y", "D:\\z", "C:\\top", "\\\\srv\\share\\s", "C:\\Users\\me", "C:\\"]);
+  assert.deepEqual(L.addDirs(["claude", "--add-dir", "sub dir/a"], "c:/Work", home), ["C:\\Work\\sub dir\\a"]);
+  // POSIX unchanged (no Windows cwd or home).
+  assert.deepEqual(L.addDirs(["claude", "--add-dir", "C:\\x"], "/w", "/home/me"), ["/w/C:\\x"]);
+});
