@@ -87,7 +87,7 @@ c.commit()`, join(X, "state_5.sqlite"), PARENT, CHILD, rp, rc]);
   assert.deepEqual(b.rest, a.rest);
   // Sanity: the fixture exercised every section.
   const r = P.parseRound(hp, now);
-  assert.ok(r.sessions.has(sleeper.pid) && r.subs.get(SID)?.length === 2 && r.models.get(SID) === "claude-opus-5-5");
+  assert.ok(r.sessions.has(sleeper.pid) && new Set(r.subs.get(SID)?.map((x) => x.id)).size === 2 && r.models.get(SID) === "claude-opus-5-5");
   assert.ok(r.open.has(PARENT) && r.rows.length === 2 && r.st.size === 2 && r.env.get(cx) === "t42");
   assert.ok(r.dpids.get(ag)?.has(C1) && r.dpids.get(ag)?.has(C2) && r.recs.length === 1 && r.tails.has(SUB));
   console.log(`differential: equal parseRound results (${hp.split("\n").length} lines)`);

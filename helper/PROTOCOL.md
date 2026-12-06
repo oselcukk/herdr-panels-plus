@@ -74,6 +74,11 @@ script prints for a missing `/proc/<pid>/environ`.
   Empty when unset or unreadable (protected or elevated processes).
 - `F	<uuid>`: rollouts `<codex>/sessions/**/rollout-*<uuid>.jsonl` held open by an `X:` pid, found
   with `FileProcessIdsUsingFileInformation` on our own handle (no foreign handle is touched).
+  Deviation (cost, measured on the runners): only rollouts written since the earliest `X:` process
+  started (less 2 s), plus the 16 newest, are asked about (each query costs 1.3 ms on the x64 runner,
+  4 ms on arm64). A rollout a process holds open without
+  having written it since it started, and older than the 16 newest, is missed (on Linux `/proc`
+  would show it).
 - `Q	<json>`: the script's recursive query on `<codex>/state_5.sqlite`, read-only through the
   bundled SQLite (WAL read), columns `id name cwd created path nick apath model effort parent`.
   A missing or unreadable DB is `!	codex-db` and no `Q`.

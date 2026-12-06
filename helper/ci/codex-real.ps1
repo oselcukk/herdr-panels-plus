@@ -26,7 +26,7 @@ New-Item -ItemType Directory -Force $work | Out-Null
 $cmd = (Get-Command codex.cmd -ErrorAction SilentlyContinue).Source
 Write-Output "RISK: codex launcher: $cmd"
 if (-not $cmd) { Write-Output 'RISK: codex not installable here; Codex rollout question stays open'; exit 0 }
-$p = Start-Process -FilePath $cmd -ArgumentList @('exec', '--skip-git-repo-check', 'say hi') -WorkingDirectory $work -PassThru -RedirectStandardOutput (Join-Path $h 'out.txt') -RedirectStandardError (Join-Path $h 'err.txt')
+$p = Start-Process -FilePath $cmd -ArgumentList @('exec', '--skip-git-repo-check', 'hello') -WorkingDirectory $work -PassThru -RedirectStandardOutput (Join-Path $h 'out.txt') -RedirectStandardError (Join-Path $h 'err.txt')
 if (-not $p) { Write-Output 'RISK: codex did not start; Codex rollout question stays open'; exit 0 }
 Start-Sleep -Seconds 15
 Write-Output '--- processes named like codex (pid, ppid, name, argv) ---'

@@ -13,13 +13,17 @@ fn bench_round() {
         let dd = day.join(format!("{d:02}"));
         std::fs::create_dir_all(&dd).unwrap();
         for i in 0..100 {
-            std::fs::write(dd.join(format!("rollout-2026-12-{d:02}T00-00-00-{:08x}-0000-0000-0000-{:012x}.jsonl", d, i)), "{}\n").unwrap();
+            let f = dd.join(format!("rollout-2026-12-{d:02}T00-00-00-{:08x}-0000-0000-0000-{:012x}.jsonl", d, i));
+            std::fs::write(&f, "{}\n").unwrap();
+            // Old threads: last written days ago (spread so the newest-16 rule has an order to pick from).
+            let age = Duration::from_secs(3 * 86400 + (d * 100 + i) as u64 * 60);
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - age).unwrap();
         }
     }
     let held = day.join("05").join(format!("rollout-2026-12-05T00-00-00-{:08x}-0000-0000-0000-{:012x}.jsonl", 5, 7));
     let exe = cli(&home, "codex", &fakecli());
     let sleeper = cli(&home, "sleeper", &fakecli());
-    let codex = spawn(&exe, &["app-server"], &[("FAKECLI_HOLD", held.display().to_string()), ("FAKECLI_WRITE", "1".into())]);
+    let codex = spawn(&exe, &["app-server"], &[("FAKECLI_HOLD", held.display().to_string()), ("FAKECLI_WRITE", "1".into()), ("FAKECLI_SLEEP", "1800".into())]);
     let base = procs().len();
     let mut fakes = Vec::new();
     while base + fakes.len() < 300 {

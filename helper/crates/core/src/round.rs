@@ -254,14 +254,14 @@ pub fn timing(what: &str, t: std::time::Instant, extra: &str) {
 }
 
 /// Rollouts always asked about regardless of age (the newest by mtime).
-pub const NEWEST_ROLLOUTS: usize = 64;
+pub const NEWEST_ROLLOUTS: usize = 16;
 /// Slack under the earliest holder's start for "written since it started".
-pub const SINCE_SLACK: f64 = 60.0;
+pub const SINCE_SLACK: f64 = 2.0;
 
 /// Every `rollout-*.jsonl` under `<codex>/sessions` (depth-limited). With `since` (the earliest
-/// creation time of the processes asked about), only rollouts written after it (less a minute) and the
+/// creation time of the processes asked about), only rollouts written after it (less 2 s) and the
 /// [`NEWEST_ROLLOUTS`] newest: a file a process holds open was created or appended by it after it
-/// started. Asking about every rollout costs about a millisecond each on Windows (benchmark).
+/// started. Asking about every rollout costs 1.3 ms (x64) to 4 ms (arm64) each on the CI runners (benchmark).
 pub fn codex_candidates_since(codex: &Path, since: Option<f64>) -> Vec<(PathBuf, bool)> {
     let all = codex_candidates(codex);
     let Some(since) = since else { return all };

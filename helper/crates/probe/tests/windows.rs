@@ -83,7 +83,7 @@ fn t1_codex_exec_rollout_env_db() {
     assert!(wp[2].parse::<u64>().unwrap() > 1_700_000_000);
     assert_eq!(wp[3], "\"type\":\"task_started\"");
     // Limitation of the candidate filter (round.rs codex_candidates_since): a rollout held open but not
-    // written since the holder started is still found while it is among the newest 64.
+    // written since the holder started is still found while it is among the newest 16.
     let idle = spawn(&exe, &["app-server"], &[("FAKECLI_HOLD", parent.display().to_string())]);
     let o = run(&["round", &format!("X:{}", idle.pid)], &env, 20);
     eprintln!("RESULT: t1 idle holder (not written since start) F lines: {:?}", o.tagged("F"));

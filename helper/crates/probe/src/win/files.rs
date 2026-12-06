@@ -115,7 +115,7 @@ fn open_by_inner(pids: &[u32], candidates: Vec<(PathBuf, bool)>) -> Result<Vec<(
         }
         Ok(out)
     };
-    if candidates.len() < 128 {
+    if candidates.len() < 8 {
         return ask(&candidates);
     }
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 8);
