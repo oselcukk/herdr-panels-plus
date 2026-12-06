@@ -1,0 +1,3 @@
+# Committed helper binaries (mods/*/bin) are bytes, never text.
+*.exe binary
+mods/*/bin/SHA256SUMS text eol=lf

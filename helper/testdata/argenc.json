@@ -1,0 +1,77 @@
+{
+ "about": "u:<enc> argument encoding (helper/PROTOCOL.md): UTF-8 bytes, [A-Za-z0-9.-] literal, every other byte _HH with upper-case hex. The helper also decodes lower-case hex and takes an argument without the u: prefix as it is.",
+ "cases": [
+  {
+   "s": "",
+   "enc": "u:"
+  },
+  {
+   "s": "-",
+   "enc": "u:-"
+  },
+  {
+   "s": "plain.txt",
+   "enc": "u:plain.txt"
+  },
+  {
+   "s": "a_b",
+   "enc": "u:a_5Fb"
+  },
+  {
+   "s": "C:\\Users\\me\\proj",
+   "enc": "u:C_3A_5CUsers_5Cme_5Cproj"
+  },
+  {
+   "s": "C:\\dir with space\\",
+   "enc": "u:C_3A_5Cdir_20with_20space_5C"
+  },
+  {
+   "s": "\\\\server\\share\\x",
+   "enc": "u:_5C_5Cserver_5Cshare_5Cx"
+  },
+  {
+   "s": "C:/mixed\\sep/",
+   "enc": "u:C_3A_2Fmixed_5Csep_2F"
+  },
+  {
+   "s": "x,y;z=1&2",
+   "enc": "u:x_2Cy_3Bz_3D1_262"
+  },
+  {
+   "s": "\"quoted\" 'single'",
+   "enc": "u:_22quoted_22_20_27single_27"
+  },
+  {
+   "s": "%PATH% ^caret !bang",
+   "enc": "u:_25PATH_25_20_5Ecaret_20_21bang"
+  },
+  {
+   "s": "ü ş ğ İ",
+   "enc": "u:_C3_BC_20_C5_9F_20_C4_9F_20_C4_B0"
+  },
+  {
+   "s": "日本語",
+   "enc": "u:_E6_97_A5_E6_9C_AC_E8_AA_9E"
+  },
+  {
+   "s": "emoji 😀",
+   "enc": "u:emoji_20_F0_9F_98_80"
+  },
+  {
+   "s": "tab\there\nnewline",
+   "enc": "u:tab_09here_0Anewline"
+  },
+  {
+   "s": "~/rel/../x",
+   "enc": "u:_7E_2Frel_2F.._2Fx"
+  },
+  {
+   "s": "u:not-a-prefix",
+   "enc": "u:u_3Anot-a-prefix"
+  },
+  {
+   "s": "C:\\a$b`c",
+   "enc": "u:C_3A_5Ca_24b_60c"
+  }
+ ]
+}

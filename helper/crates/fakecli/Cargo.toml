@@ -1,0 +1,10 @@
+[package]
+name = "fakecli"
+description = "Test stand-in for codex.exe / claude.exe / agy.exe in the herdrplus-probe tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
