@@ -77,7 +77,7 @@ export function trashOutcome(code, detail) {
     case 0: return { gone: true, error: null };
     case 5: return { gone: true, error: null };
     case 3: return { gone: false, error: null };
-    case 2: return { gone: false, error: "Not deleted: Windows would have deleted it for good without asking, so it was left in place" };
+    case 2: return { gone: false, error: "Not deleted: Windows would have deleted it for good without asking (the Recycle Bin is off and its delete confirmation is off), so it was left in place" };
     case 1: return { gone: false, error: `Not deleted: the Recycle Bin refused it${more}` };
     case 4: return { gone: true, error: `Deleted for good WITHOUT Windows asking. This should never happen; please report it${more}` };
     default: return { gone: null, error: `The Recycle Bin helper ended with code ${code}; nothing else was tried. Check whether the item is still there${more}` };

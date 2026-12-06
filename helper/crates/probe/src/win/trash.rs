@@ -2,7 +2,8 @@
 //! the user's decision of 2026-12-06): an item goes to the Recycle Bin; when Windows cannot recycle it (too
 //! big for the bin, the bin off for the volume or by policy, a volume without a bin), the shell's own
 //! "permanently delete?" warning asks the user, and the user decides. Never allowed: a permanent delete
-//! that Windows did not ask about.
+//! that Windows did not ask about; where Windows would not ask (the bin off and its delete confirmation
+//! off), the item is left in place (exit 2).
 //!
 //! `IFileOperation` with the flags in `flags()` (each one's reason is there), plus:
 //!
@@ -41,11 +42,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// - FOF_WANTNUKEWARNING: "Send a warning if a file or folder is being destroyed during a delete
 ///   operation rather than recycled" (Microsoft, IFileOperation::SetOperationFlags): the "too big to
 ///   recycle" question.
-/// - no FOF_NOCONFIRMATION: with it, Windows deleted for good without asking when the bin was off for the
-///   volume (NukeOnDelete), off by policy (NoRecycleFiles) or missing (\\localhost\C$); measured on the
-///   CI runners, run 47597403300. FOF_WANTNUKEWARNING only "partially overrides" it (Microsoft): it kept the
-///   too-big question alone. Without it Windows asks its own "permanently delete?" question in those cases,
-///   and asks "move to the Recycle Bin?" only when the user turned that on in the bin's properties.
+/// - no FOF_NOCONFIRMATION: with it, Windows deleted for good without asking on \\localhost\C$ (no bin)
+///   too, not only with the bin off (CI runners, run 47597403300); FOF_WANTNUKEWARNING only "partially
+///   overrides" it (Microsoft) and kept the too-big question alone. Without it Windows asks "permanently
+///   delete?" for a volume without a bin and "too big to recycle?" whatever the bin's "Display delete
+///   confirmation dialog" setting; with that setting on it also asks "move to the Recycle Bin?" and, for a
+///   bin that is off (NukeOnDelete, NoRecycleFiles), "permanently delete?". With the setting off (Windows'
+///   default) and the bin off, Windows deletes for good without a question (run 47598572669, belt off):
+///   the belt refuses that delete (exit 2).
 /// - FOF_SILENT: no progress window, so every new window of ours is a question (the watcher).
 /// - FOF_NOERRORUI: errors (a locked file, ...) come back to us; the mod shows them.
 /// - FOFX_EARLYFAILURE: stop at the first error.
@@ -54,8 +58,10 @@ fn flags() -> u32 {
 }
 
 /// The belt: `PreDeleteItem` vetoes a delete that will not recycle (no TSF_DELETE_RECYCLE_IF_POSSIBLE)
-/// while no Windows question has been seen, so a shell that skipped its question cannot delete for good.
-const BELT: bool = false;
+/// while no Windows question has been seen, so Windows cannot delete for good without asking. On the CI
+/// runners every question Windows asks for such a delete came before `PreDeleteItem` (the shell asks first,
+/// then deletes); a no-recycle `PreDeleteItem` without one was always followed by a silent permanent delete.
+const BELT: bool = true;
 
 /// A window of ours that the watcher saw: when (ms after the operation started), class, title, and the
 /// texts of its child windows (classic dialogs; DirectUI dialogs keep theirs inside).

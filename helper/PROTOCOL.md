@@ -60,17 +60,31 @@ Bin?" first, as on macOS.
 
 **Not** `FOF_NOCONFIRMATION`: Microsoft says `FOF_WANTNUKEWARNING` only "partially overrides" it, and
 on the CI runners (run 47597403300, both architectures) it did: with both flags Windows asked for the
-too-big case ("This file is too big to recycle. Do you want to permanently delete it?") but deleted for
-good without a question with `NukeOnDelete=1`, `NoRecycleFiles=1` and on `\\localhost\C$`. Without it
-Windows asks its permanent-delete question in those cases too; its "move to the Recycle Bin?" question
-then appears only when the user turned on the bin's "Display delete confirmation dialog" (off by default
-on Windows 10 and 11), which is Explorer's behaviour as well.
+too-big case but deleted for good without a question with `NukeOnDelete=1`, `NoRecycleFiles=1` and on
+`\\localhost\C$`.
+
+What Windows asks without it, measured on both runners (run 47598572669, belt off, the bin's "Display
+delete confirmation dialog" setting off = Windows' default, and on):
+
+| Case | Setting off | Setting on |
+|---|---|---|
+| normal file, folder | nothing; recycled | "Are you sure you want to move this file/folder to the Recycle Bin?" |
+| too big for the bin (`MaxCapacity`) | "This file is too big to recycle. Do you want to permanently delete it?" | "move to the Recycle Bin?", then the too-big question |
+| `\\localhost\C$` (no bin) | "Are you sure you want to permanently delete this file?" | the same |
+| `NukeOnDelete=1`, `NoRecycleFiles=1` | **nothing: deleted for good** | "Are you sure you want to permanently delete this file?" |
+| locked file | no question; error `0x80270027` | "move to the Recycle Bin?"; No keeps it |
+
+So with the bin off and the setting off, Windows itself would delete for good without asking. That is
+the one thing the rule forbids, so the belt (below) refuses it: exit 2, the item stays, and the mod says
+Windows would have deleted it for good without asking. With the setting on, Windows asks its own
+questions in every case (the mod's question comes first, as Explorer's Delete key plus that setting).
 
 A progress sink and a watcher:
 
 - `PreDeleteItem` notes the transfer flags. The belt: a delete without `TSF_DELETE_RECYCLE_IF_POSSIBLE`
-  (it will not recycle) is vetoed with `E_ABORT` unless the watcher has already seen a shell question,
-  so a shell that skips its question cannot delete for good (exit 2).
+  (it will not recycle) is vetoed with `E_ABORT` unless the watcher has already seen a shell question
+  (exit 2). On the runners Windows asked every question about such a delete before `PreDeleteItem`;
+  the too-big question comes after it, but there the flags still say "recycle".
 - `PostDeleteItem`: a Recycle Bin item when `psiNewlyCreated` is set, a permanent delete when it is null.
 - A watcher thread lists the helper's own visible top-level windows every 10 ms while the operation
   runs (`EnumWindows`, `GetClassNameW`, `InternalGetWindowText`: none sends a window message, so it cannot
@@ -80,8 +94,11 @@ A progress sink and a watcher:
 
 The gate (`crates/probe/tests/trash.rs`, both Windows runners): a stand-in for the user
 (`ci/answer-dialog.ps1`, UI Automation and the classic dialog controls) watches the helper's windows,
-records their text and presses No (Yes on two throwaway files). Each case must end recycled and in the
-bin, or with a Windows question answered No and the item in place; the Yes cases must show the
+records their text and presses No (Yes on throwaway files), once with the bin's confirmation setting
+off and once on (`ci/confirm-delete.ps1`, SHGetSetSettings). Each case must end recycled and in the bin,
+or with a Windows question answered No and the item in place; the locked file may also end with an
+error and the item in place; with the setting off, `NukeOnDelete`/`NoRecycleFiles` must end refused by
+the belt (exit 2) with the item in place, as Windows does not ask there. The Yes cases must show the
 question and only then lose the item. A permanent delete without a question fails the gate. Release
 builds print `trash` in the `version` flags only when the gate passed on both runners.
 

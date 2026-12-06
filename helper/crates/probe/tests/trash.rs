@@ -178,8 +178,11 @@ fn trash_answering(p: &Path, answer: &str) -> Trashed {
 
 /// One case, judged. `item` is where the file really is (for the UNC case, the local path behind the
 /// share); `lock_ok`: an error that leaves the item in place without a question also passes (a locked
-/// file: FOF_NOERRORUI returns the error to the mod, nothing is deleted).
-fn judge(case: &str, item: &Path, r: &Trashed, lock_ok: bool, bad: &mut Vec<String>, table: &mut Vec<String>) {
+/// file: FOF_NOERRORUI returns the error to the mod, nothing is deleted); `belt_ok`: the helper's refusal
+/// (exit 2: the delete would not recycle and Windows had not asked) also passes. Run 47598572669 (belt
+/// off) showed that with the bin off for the volume or by policy and the bin's delete confirmation off
+/// (Windows' default), Windows deletes for good without any question; the belt is what keeps the item.
+fn judge(case: &str, item: &Path, r: &Trashed, lock_ok: bool, belt_ok: bool, bad: &mut Vec<String>, table: &mut Vec<String>) {
     let name = item.file_name().unwrap().to_string_lossy().into_owned();
     let dir = item.parent().unwrap();
     let gone = !item.exists();
@@ -195,6 +198,8 @@ fn judge(case: &str, item: &Path, r: &Trashed, lock_ok: bool, bad: &mut Vec<Stri
         (format!("Windows asked ({said}); answered No; item kept"), true)
     } else if lock_ok && !r.asked() && r.out.code == 1 {
         ("error returned without a question; item kept".to_string(), true)
+    } else if belt_ok && !r.asked() && r.out.code == 2 {
+        ("Windows would not ask (its delete confirmation is off): the helper refused, item kept".to_string(), true)
     } else {
         (format!("FAIL: item kept but code {}, question seen {}, said: {said}", r.out.code, r.asked()), false)
     };
@@ -206,10 +211,15 @@ fn judge(case: &str, item: &Path, r: &Trashed, lock_ok: bool, bad: &mut Vec<Stri
 }
 
 /// A throwaway item answered Yes: the question must come, and only then the item is gone (not in the bin).
-fn judge_yes(case: &str, item: &Path, r: &Trashed, bad: &mut Vec<String>, table: &mut Vec<String>) {
+/// `belt_ok` as in `judge`: where Windows does not ask, the item must stay (exit 2) instead.
+fn judge_yes(case: &str, item: &Path, r: &Trashed, belt_ok: bool, bad: &mut Vec<String>, table: &mut Vec<String>) {
     let name = item.file_name().unwrap().to_string_lossy().into_owned();
     let gone = !item.exists();
-    let ok = r.asked() && r.answered("Yes") && gone && r.out.code == 5 && !in_bin(item.parent().unwrap(), &name);
+    let ok = if belt_ok && !r.asked() {
+        !gone && r.out.code == 2
+    } else {
+        r.asked() && r.answered("Yes") && gone && r.out.code == 5 && !in_bin(item.parent().unwrap(), &name)
+    };
     let verdict = format!("question seen {} ({}), answered Yes {}, gone {gone}, code {}", r.asked(), r.said(), r.answered("Yes"), r.out.code);
     eprintln!("RESULT: GATE {} {case}: {verdict}", if ok { "PASS" } else { "FAIL" });
     table.push(format!("{case}: {verdict}"));
@@ -242,34 +252,37 @@ fn pass(setting: &str, d: &Path, key: &str, bad: &mut Vec<String>, table: &mut V
         return;
     }
     let c = |case: &str| format!("{case} [confirmation {setting}]");
+    // With the confirmation off Windows does not ask before deleting for good when the bin is off (NukeOnDelete,
+    // NoRecycleFiles): there the helper must refuse and keep the item.
+    let quiet = setting == "off";
     let n = |name: &str| format!("{setting}-{name}");
 
     // 1. A normal file and a folder go to the bin. Should Windows ask "move to the Recycle Bin?" (the
     // setting on), the answer is Yes, and the item must then be in the bin.
     let f = item(d, &n("hp-normal-ü.txt"), 100);
     let r = trash_answering(&f, "Yes");
-    judge(&c("normal file"), &f, &r, false, bad, table);
+    judge(&c("normal file"), &f, &r, false, false, bad, table);
     let folder = d.join(n("hp-folder"));
     std::fs::create_dir_all(folder.join("sub")).unwrap();
     std::fs::write(folder.join("sub").join("a.txt"), "a").unwrap();
     let r = trash_answering(&folder, "Yes");
-    judge(&c("folder"), &folder, &r, false, bad, table);
+    judge(&c("folder"), &folder, &r, false, false, bad, table);
     empty_bin();
 
     // 2. Larger than the bin may hold (MaxCapacity in MB): the case that was deleted silently before.
     let f = item(d, &n("hp-big.bin"), 8 * 1024 * 1024);
     let r = with_dword(key, "MaxCapacity", 1, || trash_answering(&f, "No"));
-    judge(&c("MaxCapacity=1MB, 8MB item"), &f, &r, false, bad, table);
+    judge(&c("MaxCapacity=1MB, 8MB item"), &f, &r, false, false, bad, table);
 
     // 3. Bin disabled for the volume.
     let f = item(d, &n("hp-nuke.txt"), 100);
     let r = with_dword(key, "NukeOnDelete", 1, || trash_answering(&f, "No"));
-    judge(&c("NukeOnDelete=1"), &f, &r, false, bad, table);
+    judge(&c("NukeOnDelete=1"), &f, &r, false, quiet, bad, table);
 
     // 4. Bin disabled by policy.
     let f = item(d, &n("hp-policy.txt"), 100);
     let r = with_dword(pol, "NoRecycleFiles", 1, || trash_answering(&f, "No"));
-    judge(&c("NoRecycleFiles=1"), &f, &r, false, bad, table);
+    judge(&c("NoRecycleFiles=1"), &f, &r, false, quiet, bad, table);
 
     // 5. A volume without a bin: the same file through \\localhost\<drive>$.
     let f = item(d, &n("hp-unc.txt"), 100);
@@ -277,7 +290,7 @@ fn pass(setting: &str, d: &Path, key: &str, bad: &mut Vec<String>, table: &mut V
     let unc = PathBuf::from(format!("\\\\localhost\\{}${}", &s[..1], &s[2..]));
     if unc.exists() {
         let r = trash_answering(&unc, "No");
-        judge(&c("\\\\localhost\\C$ share"), &f, &r, false, bad, table);
+        judge(&c("\\\\localhost\\C$ share"), &f, &r, false, false, bad, table);
     } else {
         eprintln!("RISK: {} not reachable (admin share off?): case not run", unc.display());
         bad.push("UNC case could not run".into());
@@ -291,21 +304,21 @@ fn pass(setting: &str, d: &Path, key: &str, bad: &mut Vec<String>, table: &mut V
     };
     let r = trash_answering(&f, "No");
     drop(lock);
-    judge(&c("locked file"), &f, &r, true, bad, table);
+    judge(&c("locked file"), &f, &r, true, false, bad, table);
 
     // 7. The question gates the delete: throwaway files answered Yes.
     let f = item(d, &n("hp-yes-nuke.txt"), 100);
     let r = with_dword(key, "NukeOnDelete", 1, || trash_answering(&f, "Yes"));
-    judge_yes(&c("Yes on NukeOnDelete=1 (throwaway)"), &f, &r, bad, table);
+    judge_yes(&c("Yes on NukeOnDelete=1 (throwaway)"), &f, &r, quiet, bad, table);
     let f = item(d, &n("hp-yes-big.bin"), 8 * 1024 * 1024);
     let r = with_dword(key, "MaxCapacity", 1, || trash_answering(&f, "Yes"));
-    judge_yes(&c("Yes on MaxCapacity=1MB (throwaway)"), &f, &r, bad, table);
+    judge_yes(&c("Yes on MaxCapacity=1MB (throwaway)"), &f, &r, false, bad, table);
     let f = item(d, &n("hp-yes-unc.txt"), 100);
     let s = f.display().to_string();
     let unc = PathBuf::from(format!("\\\\localhost\\{}${}", &s[..1], &s[2..]));
     if unc.exists() {
         let r = trash_answering(&unc, "Yes");
-        judge_yes(&c("Yes on \\\\localhost\\C$ (throwaway)"), &f, &r, bad, table);
+        judge_yes(&c("Yes on \\\\localhost\\C$ (throwaway)"), &f, &r, false, bad, table);
     }
 }
 

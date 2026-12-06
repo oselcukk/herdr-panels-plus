@@ -106,7 +106,7 @@ test("native Windows Delete: the helper's trash with the encoded path; success c
 
 test("native Windows Delete: codes that are errors show their own message; nothing else is tried", async () => {
   const cases = [
-    [2, /Windows would have deleted it for good without asking, so it was left in place/],
+    [2, /Windows would have deleted it for good without asking \(.*\), so it was left in place/],
     [1, /the Recycle Bin refused it \(access denied\)/],
     [4, /Deleted for good WITHOUT Windows asking/],
     [7, /ended with code 7; nothing else was tried/],
