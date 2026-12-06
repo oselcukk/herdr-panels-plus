@@ -82,6 +82,8 @@ script prints for a missing `/proc/<pid>/environ`.
 - `Q	<json>`: the script's recursive query on `<codex>/state_5.sqlite`, read-only through the
   bundled SQLite (WAL read), columns `id name cwd created path nick apath model effort parent`.
   A missing or unreadable DB is `!	codex-db` and no `Q`.
+  Values are as the DB holds them: the real Codex CLI on the Windows runner stored `cwd` as
+  `\\?\D:\...` (extended-length prefix) and `rollout_path` as `D:\...`; compare through a canonical form.
 - `W	<path>	<mtime>	<event>`: per row, `path` exactly as the DB holds it (not JSON-escaped).
 - `D G S U T`: Antigravity, as the script; candidates are `<agy>/conversations/<id>.db` files and
   `<agy>/brain/<id>` folders (a folder is opened with `FILE_FLAG_BACKUP_SEMANTICS`).

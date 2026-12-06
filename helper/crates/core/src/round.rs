@@ -263,25 +263,21 @@ pub const SINCE_SLACK: f64 = 2.0;
 /// [`NEWEST_ROLLOUTS`] newest: a file a process holds open was created or appended by it after it
 /// started. Asking about every rollout costs 1.3 ms (x64) to 4 ms (arm64) each on the CI runners (benchmark).
 pub fn codex_candidates_since(codex: &Path, since: Option<f64>) -> Vec<(PathBuf, bool)> {
-    let all = codex_candidates(codex);
-    let Some(since) = since else { return all };
-    let mut v: Vec<(f64, PathBuf)> = all
-        .into_iter()
-        .map(|(p, _)| {
-            let m = std::fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0.0, |d| d.as_secs_f64());
-            (m, p)
-        })
-        .collect();
+    let all = rollouts(codex);
+    let Some(since) = since else { return all.into_iter().map(|(p, _)| (p, false)).collect() };
+    let mut v: Vec<(f64, PathBuf)> = all.into_iter().map(|(p, m)| (m, p)).collect();
     v.sort_by(|a, b| b.0.total_cmp(&a.0));
     v.into_iter().enumerate().filter(|(i, (m, _))| *i < NEWEST_ROLLOUTS || *m >= since - SINCE_SLACK).map(|(_, (_, p))| (p, false)).collect()
 }
 
 /// Every `rollout-*.jsonl` under `<codex>/sessions` (depth-limited).
 pub fn codex_candidates(codex: &Path) -> Vec<(PathBuf, bool)> {
+    rollouts(codex).into_iter().map(|(p, _)| (p, false)).collect()
+}
+
+/// Rollout files with their mtime (seconds), from the folder listing itself (on Windows the listing
+/// carries the times, so no file is opened).
+fn rollouts(codex: &Path) -> Vec<(PathBuf, f64)> {
     let mut out = Vec::new();
     let mut stack = vec![(codex.join("sessions"), 0usize)];
     while let Some((d, depth)) = stack.pop() {
@@ -294,7 +290,9 @@ pub fn codex_candidates(codex: &Path) -> Vec<(PathBuf, bool)> {
                     stack.push((p, depth + 1));
                 }
             } else if rollout_id(&p).is_some() {
-                out.push((p, false));
+                let m =
+                    e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64());
+                out.push((p, m));
             }
         }
     }
