@@ -5,7 +5,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, hc, home, readTextFile, watchFolder, checking, knownAgents, machines, settings } from "herdr";
 // What differs between macOS, Linux/WSL and native Windows, and the parsers they share.
-import { hostMode, localPath, slugOf, configDir, watchHits, parseSubs, applyNotes, applyNoteEvents, notesSig, lastAssistantModel, etimeMs, parseRound, LINUX_SCRIPT,
+import { hostMode, localPath, slugOf, sameCwd, configDir, watchHits, parseSubs, applyNotes, applyNoteEvents, notesSig, lastAssistantModel, etimeMs, parseRound, LINUX_SCRIPT,
   psArgv, WIN_SUBS, WIN_NOTES, WIN_TAIL, WIN_SESSIONS, WIN_ENV, WIN_ALIVE, parseSessionPids, parseAlive, progName, skipWrappers, oneShot, argvModel } from "./platform.js";
 // herdrplus-probe, the native Windows helper: found once (version handshake), off for 10 minutes when it fails.
 import { find as findHelper, run as runHelper } from "./helper.js";
@@ -709,8 +709,8 @@ export default class Agents extends View {
       if (assign.has(k.address)) continue;
       const inf = this.infoOf(k.address);
       const cwd = inf?.cwdNow ?? k.cwd;
-      if (terms.filter((o) => !assign.has(o.address) && (this.infoOf(o.address)?.cwdNow ?? o.cwd) === cwd).length !== 1) continue;
-      const c = roots.filter((x) => !claimed.has(x.id) && x.cwd === cwd && (x.created ?? 0) >= (inf?.created ?? 0) - 5000).sort((a, b) => (b.created ?? 0) - (a.created ?? 0))[0];
+      if (terms.filter((o) => !assign.has(o.address) && sameCwd(this.infoOf(o.address)?.cwdNow ?? o.cwd, cwd)).length !== 1) continue;
+      const c = roots.filter((x) => !claimed.has(x.id) && sameCwd(x.cwd, cwd) && (x.created ?? 0) >= (inf?.created ?? 0) - 5000).sort((a, b) => (b.created ?? 0) - (a.created ?? 0))[0];
       if (c) { claimed.add(c.id); assign.set(k.address, c); }
     }
     const out = new Map();

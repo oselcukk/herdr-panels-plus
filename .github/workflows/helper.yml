@@ -116,9 +116,8 @@ jobs:
         continue-on-error: true
         timeout-minutes: 8
         run: ./ci/codex-real.ps1 -Probe target/release/herdrplus-probe.exe
-      - name: JS tests (node --test tests)
+      - name: JS tests (node --test tests; blocking)
         id: js
-        continue-on-error: true
         working-directory: .
         run: node --test "tests/**/*.test.mjs"
       - name: Release binaries (Delete on and off) and gate

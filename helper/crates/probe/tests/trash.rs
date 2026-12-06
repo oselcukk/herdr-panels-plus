@@ -185,8 +185,9 @@ fn judge(case: &str, item: &Path, r: &Trashed, lock_ok: bool, bad: &mut Vec<Stri
     let gone = !item.exists();
     let said = r.said();
     let (verdict, ok) = if gone {
-        if r.out.code == 0 && !r.asked() && in_bin(dir, &name) {
-            ("recycled, found in the bin".to_string(), true)
+        if r.out.code == 0 && in_bin(dir, &name) {
+            let q = if r.asked() { format!(" (Windows asked first: {said})") } else { String::new() };
+            (format!("recycled, found in the bin{q}"), true)
         } else {
             (format!("FAIL: gone (code {}, question seen {}, said: {said})", r.out.code, r.asked()), false)
         }
@@ -226,14 +227,15 @@ fn trash_cases() {
     let key = volume_key(&d);
     let pol = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
 
-    // 1. A normal file and a folder go to the bin.
+    // 1. A normal file and a folder go to the bin. Should Windows ask "move to the Recycle Bin?" (the bin's
+    // own confirmation setting), the answer is Yes, and the item must then be in the bin.
     let f = item(&d, "hp-normal-ü.txt", 100);
-    let r = trash_answering(&f, "No");
+    let r = trash_answering(&f, "Yes");
     judge("normal file", &f, &r, false, &mut bad, &mut table);
     let folder = d.join("hp-folder");
     std::fs::create_dir_all(folder.join("sub")).unwrap();
     std::fs::write(folder.join("sub").join("a.txt"), "a").unwrap();
-    let r = trash_answering(&folder, "No");
+    let r = trash_answering(&folder, "Yes");
     judge("folder", &folder, &r, false, &mut bad, &mut table);
     empty_bin();
 

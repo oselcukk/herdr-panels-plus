@@ -62,23 +62,37 @@ export function helperFlags(stdout) {
   }
   return [...flags];
 }
-// The helper's `trash` exit codes: 0 in the Recycle Bin, 2 refused (Windows would have deleted it for good),
-// 1 error, 4 deleted without a Recycle Bin item. Every one but 0 is a failure here; nothing else is tried.
-export function trashRefusal(code, detail) {
-  const d = String(detail ?? "").trim();
-  if (code === 2) return "Not deleted: Windows would have deleted it for good (the Recycle Bin is off, full or too small for it), so it was left in place";
-  if (code === 1) return `Not deleted: the Recycle Bin refused it${d ? ` (${d})` : ""}`;
-  if (code === 4) return `Deleted WITHOUT a copy in the Recycle Bin. This should never happen; please report it${d ? ` (${d})` : ""}`;
-  return `The Recycle Bin helper ended with code ${code}; nothing else was tried. Check whether the item is still there${d ? ` (${d})` : ""}`;
+// The helper's `trash` exit codes (helper/PROTOCOL.md). Windows' own behaviour: the item goes to the Recycle
+// Bin; when Windows cannot recycle it (too big for the bin, the bin off, a drive without one), Windows asks
+// before deleting it for good, and the user decides.
+//   0 in the Recycle Bin;  5 deleted for good after Windows asked and the user said Yes;
+//   3 Windows asked and the user said No: left in place, not an error;
+//   2 refused: it would have been deleted for good without Windows asking; left in place;
+//   1 error, left in place;  4 deleted for good WITHOUT Windows asking (never expected).
+// `gone`: the item is no longer there (true), still there (false), or unknown (null). `error`: the message
+// to show, or null when nothing went wrong.
+export function trashOutcome(code, detail) {
+  const d = String(detail ?? "").trim(), more = d ? ` (${d})` : "";
+  switch (code) {
+    case 0: return { gone: true, error: null };
+    case 5: return { gone: true, error: null };
+    case 3: return { gone: false, error: null };
+    case 2: return { gone: false, error: "Not deleted: Windows would have deleted it for good without asking, so it was left in place" };
+    case 1: return { gone: false, error: `Not deleted: the Recycle Bin refused it${more}` };
+    case 4: return { gone: true, error: `Deleted for good WITHOUT Windows asking. This should never happen; please report it${more}` };
+    default: return { gone: null, error: `The Recycle Bin helper ended with code ${code}; nothing else was tried. Check whether the item is still there${more}` };
+  }
 }
+export const trashRefusal = (code, detail) => trashOutcome(code, detail).error;
 
 // ---- What this place offers ----
 // `kind`: logic.js hostKind for this computer, or null for another machine; `tools`: PROBE_SH's answer
 // (Linux/WSL); `helper`: native Windows, the found helper's version flags (helperFlags), or null without one.
 // `ops`: which commands create/rename/check ("posix": sh; "windows": PowerShell).
-// `reveal`: the menu label or null; `trash`: { go, bin } or null (Delete is hidden).
+// `reveal`: the menu label or null; `trash`: { go, bin[, note] } or null (Delete is hidden).
 const TRASH = { go: "Move to Trash", bin: "the Trash" };
-const RECYCLE = { go: "Move to Recycle Bin", bin: "the Recycle Bin" };
+// `note`: said under the question (Windows: what happens when the item cannot be recycled).
+const RECYCLE = { go: "Move to Recycle Bin", bin: "the Recycle Bin", note: "If Windows cannot recycle it, Windows asks before deleting it for good." };
 export function place(kind, tools, helper) {
   const has = (t) => Array.isArray(tools) && tools.includes(t);
   const linuxTrash = has("gio") || has("trash-put") ? TRASH : null;
@@ -87,10 +101,11 @@ export function place(kind, tools, helper) {
     case "linux": return { kind, ops: "posix", reveal: has("dbus-send") || has("xdg-open") ? "Show in File Manager" : null, trash: linuxTrash };
     case "wsl": return { kind, ops: "posix", reveal: has("wslpath") && has("powershell.exe") ? "Reveal in Explorer" : null, trash: linuxTrash };
     // Delete on native Windows only through the helper, and only a helper built with Delete enabled ("trash"
-    // in its version flags): its IFileOperation call vetoes any delete that would not go to the Recycle Bin.
-    // Without it there is no Delete: every Recycle Bin call reachable from PowerShell (SHFileOperation through
-    // Microsoft.VisualBasic's FileSystem) deletes for good when the bin is off or too small, either after a
-    // question (AllDialogs) or silently (OnlyErrorDialogs adds FOF_NOCONFIRMATION, "Yes to All").
+    // in its version flags): its IFileOperation call recycles, and when Windows cannot recycle the item it
+    // lets Windows ask before a permanent delete (FOF_WANTNUKEWARNING). Without it there is no Delete: the
+    // Recycle Bin call reachable from PowerShell (SHFileOperation through Microsoft.VisualBasic's FileSystem)
+    // deletes for good without asking when it adds FOF_NOCONFIRMATION (OnlyErrorDialogs), and the helper's
+    // CI tests are what show that Windows asks.
     case "windows": return { kind, ops: "windows", reveal: "Reveal in Explorer",
       trash: Array.isArray(helper) && helper.includes("trash") ? RECYCLE : null };
     default: return { kind: null, ops: "posix", reveal: null, trash: null };

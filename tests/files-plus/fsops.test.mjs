@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, rmSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as F from "../../mods/files-plus/fsops.js";
@@ -69,7 +69,7 @@ test("native Windows menu: Explorer, PowerShell ops, no Delete (the Recycle Bin 
 test("native Windows with the helper: Delete only when its version flags name \"trash\"", () => {
   const f = { path: "C:\\r\\a.txt", kind: "file", root: "C:\\r" };
   const on = F.place("windows", [], ["trash"]);
-  assert.deepEqual(on.trash, { go: "Move to Recycle Bin", bin: "the Recycle Bin" });
+  assert.deepEqual(on.trash, { go: "Move to Recycle Bin", bin: "the Recycle Bin", note: "If Windows cannot recycle it, Windows asks before deleting it for good." });
   assert.equal(on.ops, "windows");
   assert.deepEqual(ids(F.buildMenu(f, on, true)), ["send", "copy-path", "copy-relative", "reveal", "new-file", "new-folder", "rename", "trash"]);
   for (const flags of [[], ["reveal"], ["Trash"], null, undefined]) assert.equal(F.place("windows", [], flags).trash, null, String(flags));
@@ -90,10 +90,18 @@ test("helper version flags and trash exit codes", () => {
   assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\ntrash off\n"), []);
   assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\ttrash\ntrash off\n"), []);
   assert.deepEqual(F.helperFlags("V\t1\t0.3.0\tx64\ntrash maybe\n"), []);
-  assert.match(F.trashRefusal(2, ""), /^Not deleted: Windows would have deleted it for good/);
+  assert.match(F.trashRefusal(2, ""), /^Not deleted: Windows would have deleted it for good without asking/);
   assert.match(F.trashRefusal(1, "locked"), /^Not deleted: the Recycle Bin refused it \(locked\)$/);
-  assert.match(F.trashRefusal(4, ""), /WITHOUT a copy in the Recycle Bin/);
+  assert.match(F.trashRefusal(4, ""), /^Deleted for good WITHOUT Windows asking/);
   assert.match(F.trashRefusal(9, ""), /code 9; nothing else was tried/);
+  // Windows' own question: No (3) keeps the item and is not an error; Yes (5) deleted it for good.
+  assert.deepEqual(F.trashOutcome(0, ""), { gone: true, error: null });
+  assert.deepEqual(F.trashOutcome(3, "kept"), { gone: false, error: null });
+  assert.deepEqual(F.trashOutcome(5, "deleted"), { gone: true, error: null });
+  assert.equal(F.trashRefusal(3, ""), null);
+  assert.equal(F.trashOutcome(4, "").gone, true);
+  assert.equal(F.trashOutcome(2, "").gone, false);
+  assert.equal(F.trashOutcome(9, "").gone, null);
 });
 
 test("wslpath output: only the line terminator goes; empty output is an error", () => {
@@ -167,9 +175,12 @@ test("file:// URIs for dbus-send have no comma or space left", () => {
 });
 
 // ---- the sh scripts, run for real ----
+// Linux and macOS only: they run in /bin/sh with POSIX tools (fake trash programs are sh scripts made
+// executable with chmod). Windows has no /bin/sh; there the PowerShell commands below are what runs.
 const sh = (script, args, opts = {}) => spawnSync("/bin/sh", ["-c", script, "files-plus", ...args], { encoding: "utf8", ...opts });
+const NO_SH = process.platform === "win32" && "POSIX sh scripts in /bin/sh; Windows has no /bin/sh (its PowerShell commands are tested below)";
 
-test("sh: create / exists / rename with hostile names never clobber or run code", () => {
+test("sh: create / exists / rename with hostile names never clobber or run code", { skip: NO_SH }, () => {
   const dir = mkdtempSync(join(tmpdir(), "fp-sh-"));
   try {
     for (const n of NASTY) {
@@ -192,13 +203,13 @@ test("sh: create / exists / rename with hostile names never clobber or run code"
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("sh: probe lists only programs that exist", () => {
+test("sh: probe lists only programs that exist", { skip: NO_SH }, () => {
   const r = sh(F.PROBE_SH, ["sh", "no-such-program-xyz"]);
   assert.equal(r.status, 0);
   assert.deepEqual(r.stdout.trim().split("\n"), ["sh"]);
 });
 
-test("Linux trash: gio first, else trash-put, else refuses; the path arrives intact; never rm", () => {
+test("Linux trash: gio first, else trash-put, else refuses; the path arrives intact; never rm", { skip: NO_SH }, () => {
   const dir = mkdtempSync(join(tmpdir(), "fp-trash-"));
   try {
     const bin = join(dir, "bin"); mkdirSync(bin);
@@ -269,15 +280,17 @@ test("Windows create / exists / rename run in pwsh with hostile names", { skip: 
   const dir = mkdtempSync(join(tmpdir(), "fp-psr-"));
   const ps = (script) => spawnSync("pwsh", F.psArgs(script), { encoding: "utf8", cwd: dir });
   try {
-    // pwsh takes ~1 s to start: the hostile names that matter most to PowerShell.
-    for (const n of ["a'b", "$(touch PWNED)", "back`touch PWNED`tick", "‘curly’ ‚q‛", "*?[x]", "sp ace;x"]) {
+    // pwsh takes ~1 s to start: the hostile names that matter most to PowerShell. Windows refuses * and ? in
+    // a name, so there "[x]" stands for the wildcard case (-Path would read it as a pattern).
+    const names = ["a'b", "$(touch PWNED)", "back`touch PWNED`tick", "‘curly’ ‚q‛", process.platform === "win32" ? "[x]" : "*?[x]", "sp ace;x"];
+    for (const n of names) {
       const p = join(dir, n);
       assert.equal(ps(F.WIN.exists(p)).status, 1, n);
       assert.equal(ps(F.WIN.createFile(p)).status, 0, n);
       assert.equal(ps(F.WIN.exists(p)).status, 0, n);
       writeFileSync(p, "keep");
       assert.notEqual(ps(F.WIN.createFile(p)).status, 0, `no clobber ${n}`);
-      assert.equal(spawnSync("cat", [p], { encoding: "utf8" }).stdout, "keep");
+      assert.equal(readFileSync(p, "utf8"), "keep");
       assert.equal(ps(F.WIN.rename(p, `${n}.r`)).status, 0, n);
       assert.ok(!existsSync(p) && existsSync(`${p}.r`), n);
       const d = join(dir, `d ${n}`);

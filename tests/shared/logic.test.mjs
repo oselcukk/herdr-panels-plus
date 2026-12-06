@@ -181,3 +181,29 @@ test("addDirs on Windows: drive, ~, relative with .., drive-rooted, UNC; drive-r
   // POSIX unchanged (no Windows cwd or home).
   assert.deepEqual(L.addDirs(["claude", "--add-dir", "C:\\x"], "/w", "/home/me"), ["/w/C:\\x"]);
 });
+
+test("extended-length prefixes: \\\\?\\D:\\x is D:\\x, \\\\?\\UNC\\srv\\share is \\\\srv\\share (Codex's cwd on Windows)", () => {
+  assert.equal(L.plainPath("\\\\?\\D:\\a\\proj"), "D:\\a\\proj");
+  assert.equal(L.plainPath("\\\\?\\d:\\"), "d:\\");
+  assert.equal(L.plainPath("\\\\?\\UNC\\srv\\share\\x"), "\\\\srv\\share\\x");
+  assert.equal(L.plainPath("\\\\?\\unc\\srv\\share"), "\\\\srv\\share");
+  assert.equal(L.plainPath("\\\\.\\C:\\x"), "C:\\x");
+  assert.equal(L.plainPath("//?/D:/a"), "D:/a");
+  // Nothing else changes.
+  for (const p of ["D:\\a", "\\\\srv\\share", "/home/u/p", "/mnt/c/x", "", null, undefined, "\\\\?\\Volume{1234}\\x"]) assert.equal(L.plainPath(p), p);
+  // Every comparison sees through the prefix, either side, any case.
+  assert.equal(L.pathKey("\\\\?\\d:\\a\\proj\\"), "D:/a/proj");
+  assert.ok(L.samePath("\\\\?\\D:\\a\\Proj", "d:\\A\\proj"));
+  assert.ok(L.samePath("\\\\?\\UNC\\srv\\share\\x", "\\\\SRV\\share\\x"));
+  assert.ok(!L.samePath("\\\\?\\D:\\a", "D:\\b"));
+  assert.ok(L.inside("D:\\a\\proj\\src\\x.js", "\\\\?\\D:\\a\\proj"));
+  assert.ok(L.inside("\\\\?\\D:\\a\\proj\\src", "D:\\A\\proj"));
+  assert.equal(L.relPath("\\\\?\\D:\\a", "D:\\a\\b\\c"), "b/c");
+  assert.equal(L.relPath("\\\\?\\UNC\\srv\\share", "\\\\srv\\share\\b"), "b");
+  assert.ok(L.isRootPath("\\\\?\\D:\\") && L.isRootPath("\\\\?\\UNC\\srv\\share") && !L.isRootPath("\\\\?\\D:\\a"));
+  // A relative --add-dir against a prefixed cwd resolves to the plain spelling.
+  assert.deepEqual(L.addDirs(["claude", "--add-dir", "..\\lib"], "\\\\?\\D:\\a\\proj", "C:\\Users\\me"), ["D:\\a\\lib"]);
+  assert.deepEqual(L.addDirs(["claude", "--add-dir=\\\\?\\D:\\x"], "D:\\a", "C:\\Users\\me"), ["D:\\x"]);
+  // POSIX comparisons stay exact.
+  assert.ok(!L.samePath("/a/b", "/A/b"));
+});

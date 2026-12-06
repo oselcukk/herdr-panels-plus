@@ -9,7 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as P from "../../mods/agents-plus/platform.js";
 
-const which = (t) => spawnSync("/bin/sh", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout.trim();
+// LINUX_SCRIPT is POSIX sh against a fake /proc, with symlinked tools: Linux and macOS only.
+const POSIX = process.platform !== "win32";
+const NOT_HERE = "LINUX_SCRIPT runs in /bin/sh with symlinked POSIX tools and a fake /proc; there is none on Windows";
+const which = (t) => (POSIX ? spawnSync("/bin/sh", ["-c", `command -v ${t}`], { encoding: "utf8" }).stdout?.trim() ?? "" : "");
 const PY = which("python3");
 const NEED = ["id", "sed", "grep", "tr", "cut", "sort", "basename", "readlink", "perl", "cat", "uniq", "head"];
 
@@ -38,7 +41,7 @@ function sandbox() {
 const PARENT = "11111111-2222-3333-4444-555555555555";
 const CHILD = "66666666-7777-8888-9999-000000000000";
 
-test("LINUX_SCRIPT, no sqlite3: the python3 fallback still reports a completed Codex child", { skip: !PY && "python3 not installed" }, () => {
+test("LINUX_SCRIPT, no sqlite3: the python3 fallback still reports a completed Codex child", { skip: (!POSIX && NOT_HERE) || (!PY && "python3 not installed") }, () => {
   const s = sandbox();
   try {
     assert.equal(existsSync(join(s.bin, "sqlite3")), false);
@@ -73,7 +76,7 @@ c.commit()`, join(cx, "state_5.sqlite"), PARENT, CHILD, pr, cr]);
 
 const SID = "8564702f-0ac0-41cb-81df-fc3e391e5d56";
 
-test("LINUX_SCRIPT: the model scan is skipped while the transcript is unchanged (an empty scan too)", () => {
+test("LINUX_SCRIPT: the model scan is skipped while the transcript is unchanged (an empty scan too)", { skip: !POSIX && NOT_HERE }, () => {
   const s = sandbox();
   try {
     const dir = join(s.home, ".claude", "projects", "-p");

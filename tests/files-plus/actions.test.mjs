@@ -83,7 +83,7 @@ test("native Windows: Delete shows only with a helper whose version names \"tras
     const ids = buildMenu(file, pl, true).map((i) => i.id);
     assert.equal(ids.includes("trash"), shown, JSON.stringify(opts));
     assert.equal(pl.reveal, "Reveal in Explorer");
-    if (shown) assert.deepEqual(pl.trash, { go: "Move to Recycle Bin", bin: "the Recycle Bin" });
+    if (shown) assert.deepEqual(pl.trash, { go: "Move to Recycle Bin", bin: "the Recycle Bin", note: "If Windows cannot recycle it, Windows asks before deleting it for good." });
   }
 });
 
@@ -93,7 +93,7 @@ test("native Windows Delete: the helper's trash with the encoded path; success c
   // The exists check after it (PowerShell: exit 1 = absent) says the item is gone.
   let present = false;
   globalThis.__herdr.exec = async (cmd, args, o) => (cmd === "powershell" ? (s.calls.push({ cmd, args, opts: o }), { code: present ? 0 : 1, stdout: "", stderr: "" }) : s.exec(cmd, args, o));
-  await A.trashEntry(file);
+  assert.equal(await A.trashEntry(file), "trashed");
   assert.deepEqual(got.a, [file.path]);
   assert.match(got.raw[0], /^u:[A-Za-z0-9._-]+$/);
   const ps = powershells(s);
@@ -104,11 +104,11 @@ test("native Windows Delete: the helper's trash with the encoded path; success c
   await assert.rejects(A.trashEntry(file), /still there: the Recycle Bin refused it/);
 });
 
-test("native Windows Delete: every non-zero trash code is a refusal with its own message; nothing else is tried", async () => {
+test("native Windows Delete: codes that are errors show their own message; nothing else is tried", async () => {
   const cases = [
-    [2, /Windows would have deleted it for good/],
+    [2, /Windows would have deleted it for good without asking, so it was left in place/],
     [1, /the Recycle Bin refused it \(access denied\)/],
-    [4, /WITHOUT a copy in the Recycle Bin/],
+    [4, /Deleted for good WITHOUT Windows asking/],
     [7, /ended with code 7; nothing else was tried/],
   ];
   for (const [code, msg] of cases) {
@@ -118,6 +118,31 @@ test("native Windows Delete: every non-zero trash code is a refusal with its own
     assert.deepEqual(after, [], `code ${code}: no other command`);
     assert.equal(s.helperCalls().filter((c) => c.args[0] === "trash").length, 1, "trash asked once");
   }
+});
+
+test("native Windows Delete: Windows asked and the user said No (3) is not an error; Yes (5) is a delete", async () => {
+  // 3: kept. No error, no exists check, nothing else runs.
+  const no = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: () => ({ code: 3, stderr: "kept: Windows asked and the answer was no\n" }) } });
+  assert.equal(await no.A.trashEntry(file), "kept");
+  assert.deepEqual(no.s.calls.filter((c) => !(isHelper(c.cmd) && ["version", "trash"].includes(c.args[0]))), []);
+  // 5: deleted for good after the user's Yes; the exists check confirms it is gone.
+  const yes = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: () => ({ code: 5 }) } });
+  let present = false;
+  globalThis.__herdr.exec = async (cmd, args, o) => (cmd === "powershell" ? (yes.s.calls.push({ cmd, args, opts: o }), { code: present ? 0 : 1, stdout: "", stderr: "" }) : yes.s.exec(cmd, args, o));
+  assert.equal(await yes.A.trashEntry(file), "deleted");
+  assert.equal(powershells(yes.s).length, 1, "only the exists check");
+  present = true;
+  await assert.rejects(yes.A.trashEntry(file), /still there/);
+});
+
+test("native Windows Delete: the helper may wait for Windows' question (long timeout)", async () => {
+  let opts = null;
+  const { A, s } = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: () => ({ code: 3 }) } });
+  const exec = globalThis.__herdr.exec;
+  globalThis.__herdr.exec = async (cmd, args, o) => { if (args?.[0] === "trash") opts = o; return exec(cmd, args, o); };
+  await A.trashEntry(file);
+  assert.ok(s.helperCalls().some((c) => c.args[0] === "trash"));
+  assert.ok(opts?.timeout >= 10 * 60 * 1000, JSON.stringify(opts));
 });
 
 test("native Windows Delete: a helper that cannot start or times out deletes nothing and tries nothing else", async () => {

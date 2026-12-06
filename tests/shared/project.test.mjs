@@ -130,6 +130,37 @@ test("native Windows, Codex: codex-threads gives the rollouts; the thread's cwd 
   assert.ok(s.calls.every((c) => isHelper(c.cmd)));
 });
 
+test("native Windows, Codex: a thread cwd stored as \\\\?\\D:\\... (as the real Codex CLI does) matches the terminal", async () => {
+  for (const [cwd, match] of [["\\\\?\\C:\\Code\\App", true], ["\\\\?\\c:\\code\\app\\", true], ["\\\\?\\C:\\Code\\Other", false]]) {
+    const mod = reset();
+    const id1 = "0199aaaa-bbbb-cccc-dddd-eeeeffff0011";
+    const roll = `D:\\codex\\sessions\\2026\\12\\06\\rollout-2026-12-06T01-02-03-${id1}.jsonl`;
+    const rows = [{ id: id1, name: null, cwd, created: 5000, path: roll, parent: null }];
+    let editsArgs = null;
+    const s = standIn({
+      sub: {
+        "codex-threads": () => `V\t1\t0.1.0\tx64\nF\t${id1}\nQ\t${JSON.stringify(rows)}\n`,
+        edits: (a) => { editsArgs = a; return `F\t${a[1]}\nE\t2026-12-06T02:00:00Z\tC:/Lib/Other/x.py\nOFF\t10\n`; },
+        roots: (a) => a.map((d) => `${d}\t${/lib/i.test(d) ? "C:/Lib/Other" : ""}`).join("\n"),
+      },
+    });
+    const shared = herdr({
+      terms: [{ address: "w2", state: "live", program: { key: "codex" }, cwd: "C:\\Code\\App", title: "" }],
+      get: { w2: { pid: 200, cwd: "C:\\Code\\App", created_ms: 1000, argv: ["codex.exe"] } },
+      focus: "w2", exec: s.exec,
+    });
+    await tick(mod);
+    if (match) {
+      assert.deepEqual(shared.get("plus.projects"), { w2: { open: "C:\\Code\\App", project: "C:\\Lib\\Other" } }, cwd);
+      // The thread's cwd goes to `edits` in its plain spelling (relative patches resolve against it).
+      assert.equal(editsArgs[3].startsWith("\\\\?\\"), false, editsArgs[3]);
+      assert.equal(editsArgs[3].toLowerCase().replace(/\\+$/, ""), "c:\\code\\app");
+    } else {
+      assert.equal(editsArgs, null, "another folder's thread is not this terminal's");
+    }
+  }
+});
+
 test("native Windows without a helper (missing, wrong protocol, failing): project-follow stays off, nothing else runs", async () => {
   for (const opts of [{ missing: ["x64", "arm64"] }, { version: "V\t2\t1.0.0\tx64" }, { version: { x64: null, arm64: null } }]) {
     const mod = reset();

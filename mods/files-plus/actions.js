@@ -160,9 +160,11 @@ export async function renameEntry(target, name) {
   return path;
 }
 
-// Never deletes for good: macOS's Trash (keeps "Put Back"), the freedesktop Trash on Linux/WSL (gio or
-// trash-put), the Recycle Bin on native Windows through the helper's `trash` (which refuses a delete that
-// would be permanent). Where none works, the menu has no Delete (see fsops.js place()).
+// macOS's Trash (keeps "Put Back"), the freedesktop Trash on Linux/WSL (gio or trash-put): never deletes for
+// good. Native Windows, through the helper's `trash`: the Recycle Bin, as Explorer does; when Windows cannot
+// recycle the item it asks before deleting it for good and the user decides there ("No" is not an error;
+// fsops.js trashOutcome). Where none works, the menu has no Delete (see fsops.js place()).
+// Returns "trashed", "deleted" (for good, after Windows asked) or "kept" (the user said No to Windows).
 export async function trashEntry(target) {
   if (target.kind === "root" || !isAbsPath(target.path) || isRootPath(target.path)) throw new Error("The shown folder cannot be deleted here");
   const pl = placeOf(target);
@@ -173,18 +175,27 @@ export async function trashEntry(target) {
     const h = await currentHelper();
     if (!h) throw new Error("Not deleted: the herdrplus-probe helper is not available right now");
     let r;
-    // Never another way to delete: a helper that fails leaves the item alone.
-    try { r = await H.run(h, ["trash", H.enc(target.path)], { timeout: 120000 }); }
+    // Never another way to delete: a helper that fails leaves the item alone. The timeout is long because
+    // Windows' question waits for the user; ending the helper closes the question and deletes nothing.
+    try { r = await H.run(h, ["trash", H.enc(target.path)], { timeout: TRASH_TIMEOUT }); }
     catch (e) { throw new Error(`Not deleted: the Recycle Bin helper did not run (${e?.message ?? e}); nothing else was tried`); }
-    if (r.code !== 0) throw new Error(F.trashRefusal(r.code, r.stderr?.trim() || r.stdout?.trim()));
+    const o = F.trashOutcome(r.code, r.stderr?.trim() || r.stdout?.trim());
+    if (o.error) {
+      if (o.gone !== false) changed(null, target.path);
+      throw new Error(o.error);
+    }
+    if (!o.gone) return "kept";
     if (await exists(target.path, null, pl.ops).catch(() => false)) throw new Error(`It is still there: ${pl.trash.bin} refused it`);
     changed(null, target.path);
-    return;
+    return r.code === 5 ? "deleted" : "trashed";
   }
   await sh(pl.kind === "macos" ? F.MAC_TRASH_SH : F.LINUX_TRASH_SH, [target.path], null);
   if (await exists(target.path, null, pl.ops)) throw new Error(`It is still there: ${pl.trash.bin} refused it`);
   changed(null, target.path);
+  return "trashed";
 }
+// How long Delete waits for the helper, Windows' question included.
+const TRASH_TIMEOUT = 15 * 60 * 1000;
 
 export async function reveal(target) {
   const pl = placeOf(target);

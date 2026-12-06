@@ -28,7 +28,7 @@ export function openMenu(target, error) {
 
 const TITLES = { "new-file": "New file", "new-folder": "New folder", rename: "Rename", trash: "Delete" };
 function openDialog(action, target) {
-  openOverlay({ mod: "files-plus", kind: "dialog", modal: true, width: 440, height: action === "trash" ? 190 : 200, props: { role: "dialog", action, target } });
+  openOverlay({ mod: "files-plus", kind: "dialog", modal: true, width: 440, height: action !== "trash" ? 200 : (target.place?.trash ?? placeOf(target).trash)?.note ? 220 : 190, props: { role: "dialog", action, target } });
 }
 
 export function initOverlay(view, p, cx) {
@@ -142,6 +142,7 @@ function renderDialog(view) {
     .child(div().id("fd-where").text_size(11.5).text_color(t.dim).truncate().tooltip(where).child(where))
     .when(danger, (el) => el.child(div().text_color(t.muted)
       .child(`Move “${basename(target.path)}” to ${bin.bin}?${target.kind === "dir" ? " Everything in this folder goes with it." : ""}`)))
+    .when(danger && Boolean(bin.note), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(bin.note)))
     .when(Boolean(view.input), (el) => el.child(Input.new(view.input).h(36).px(10).rounded(9).border_1().border_color(t.accent).bg(t.background).text_size(12.8).text_color(t.foreground)))
     .when(Boolean(view.error), (el) => el.child(div().text_size(12).text_color(t.ansi1).child(view.error)))
     .child(div().flex_1())

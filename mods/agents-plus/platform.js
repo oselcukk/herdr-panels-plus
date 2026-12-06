@@ -45,6 +45,19 @@ export function localPath(mode, helper = null) {
 // ("/Users/a/p" -> "-Users-a-p", "C:\Users\a\p" -> "C--Users-a-p").
 export const slugOf = (cwd) => String(cwd ?? "").replace(/[^A-Za-z0-9]/g, "-");
 
+// A working folder spelled one way, for matching a terminal to a Codex thread. Windows paths (C:\x,
+// \\srv\share\x) lose an extended-length or device prefix (\\?\D:\x, \\?\UNC\srv\share\x: the Codex CLI
+// stores its cwd as \\?\D:\... on Windows), get "/" separators and no trailing one, and lose case; POSIX
+// paths are kept exactly. null for no path.
+export function cwdKey(p) {
+  if (typeof p !== "string" || !p) return null;
+  const s = p.replace(/^[\\/]{2}[?.][\\/]UNC[\\/]/i, "\\\\").replace(/^[\\/]{2}[?.][\\/](?=[A-Za-z]:)/, "");
+  if (!/^[A-Za-z]:([\\/]|$)/.test(s) && !/^\\\\[^\\/]/.test(s)) return p;
+  const k = s.replace(/\\/g, "/").replace(/\/+$/, "");
+  return (/^[A-Za-z]:$/.test(k) ? k + "/" : k).toLowerCase();
+}
+export const sameCwd = (a, b) => { const k = cwdKey(a); return k !== null && k === cwdKey(b); };
+
 // `CLAUDE_CONFIG_DIR` (or `CODEX_HOME`) as Herdr reads it: empty means unset, a leading ~ is the home folder.
 export function configDir(value, home, rel) {
   const v = typeof value === "string" ? value.trim() : "";

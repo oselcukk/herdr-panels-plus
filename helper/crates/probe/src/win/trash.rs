@@ -28,8 +28,7 @@ use windows::Win32::Foundation::E_ABORT;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, FILEOPERATION_FLAGS,
-    FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
-    TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -39,26 +38,24 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// The operation flags (PROTOCOL.md, "trash"):
 /// - FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE: recycle when the volume can.
 /// - FOFX_ADDUNDORECORD: Explorer's Undo knows about it.
-/// - FOF_NOCONFIRMATION: no "Move to the Recycle Bin?" question; the mod has already asked.
 /// - FOF_WANTNUKEWARNING: "Send a warning if a file or folder is being destroyed during a delete
-///   operation rather than recycled. This flag partially overrides FOF_NOCONFIRMATION" (Microsoft,
-///   IFileOperation::SetOperationFlags). This is the question the user wants Windows to ask.
+///   operation rather than recycled" (Microsoft, IFileOperation::SetOperationFlags): the "too big to
+///   recycle" question.
+/// - no FOF_NOCONFIRMATION: with it, Windows deleted for good without asking when the bin was off for the
+///   volume (NukeOnDelete), off by policy (NoRecycleFiles) or missing (\\localhost\C$); measured on the
+///   CI runners, run 47597403300. FOF_WANTNUKEWARNING only "partially overrides" it (Microsoft): it kept the
+///   too-big question alone. Without it Windows asks its own "permanently delete?" question in those cases,
+///   and asks "move to the Recycle Bin?" only when the user turned that on in the bin's properties.
 /// - FOF_SILENT: no progress window, so every new window of ours is a question (the watcher).
 /// - FOF_NOERRORUI: errors (a locked file, ...) come back to us; the mod shows them.
 /// - FOFX_EARLYFAILURE: stop at the first error.
 fn flags() -> u32 {
-    FOF_ALLOWUNDO.0
-        | FOFX_RECYCLEONDELETE.0
-        | FOFX_ADDUNDORECORD.0
-        | FOF_NOCONFIRMATION.0
-        | FOF_WANTNUKEWARNING.0
-        | FOF_SILENT.0
-        | FOF_NOERRORUI.0
-        | FOFX_EARLYFAILURE.0
+    FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOFX_ADDUNDORECORD.0 | FOF_WANTNUKEWARNING.0 | FOF_SILENT.0 | FOF_NOERRORUI.0 | FOFX_EARLYFAILURE.0
 }
 
-/// Whether `PreDeleteItem` vetoes a non-recycling delete that Windows has not asked about yet.
-const BELT: bool = false;
+/// The belt: `PreDeleteItem` vetoes a delete that will not recycle (no TSF_DELETE_RECYCLE_IF_POSSIBLE)
+/// while no Windows question has been seen, so a shell that skipped its question cannot delete for good.
+const BELT: bool = true;
 
 /// A window of ours that the watcher saw: when (ms after the operation started), class, title, and the
 /// texts of its child windows (classic dialogs; DirectUI dialogs keep theirs inside).

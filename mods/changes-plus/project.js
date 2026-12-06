@@ -160,8 +160,9 @@ async function homeOf(s, on) {
 }
 
 // Native Windows: the helper's spelling of a path. Its "/" form of a UNC path (//server/share) is not a
-// Windows path to logic.js, so it gets "\\" back; drive paths (C:/x) stay.
-const fromHelper = (p) => (/^\/\/[^/]/.test(p ?? "") ? p.replace(/\//g, "\\") : p);
+// Windows path to logic.js, so it gets "\\" back; drive paths (C:/x) stay. An extended-length prefix goes
+// (L.plainPath): the Codex CLI stores its cwd as \\?\D:\... and the Q rows carry it as the DB holds it.
+const fromHelper = (p) => L.plainPath(/^\/\/[^/]/.test(p ?? "") ? p.replace(/\//g, "\\") : p);
 // A line of helper output that is not data: the handshake (V) or a failed section (!).
 const meta = (line) => line.startsWith("V\t") || line.startsWith("!\t");
 

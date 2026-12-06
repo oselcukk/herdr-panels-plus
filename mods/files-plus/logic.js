@@ -89,14 +89,21 @@ export function hostKind(platform, wsl) {
 
 // A Windows path: a drive (C:\, C:/, C:) or UNC (\\server\share). "/mnt/c/..." (WSL) is a Linux path.
 export const winPath = (p) => typeof p === "string" && (/^[A-Za-z]:([\\/]|$)/.test(p) || /^\\\\[^\\/]/.test(p));
+// A Windows path without its extended-length (\\?\) or device (\\.\) prefix: \\?\D:\x is D:\x and
+// \\?\UNC\srv\share\x is \\srv\share\x (the Codex CLI stores its cwd as \\?\D:\... on Windows). Either
+// separator, any case of "UNC". Anything else comes back as it is.
+export const plainPath = (p) => (typeof p !== "string" ? p
+  : p.replace(/^[\\/]{2}[?.][\\/]UNC[\\/]/i, "\\\\").replace(/^[\\/]{2}[?.][\\/](?=[A-Za-z]:)/, ""));
 // The separator a Windows path already uses (Git prints C:/x, the shell C:\x); POSIX: "/".
 const sepIn = (p) => (!winPath(p) ? "/" : /\\/.test(p) || !p.includes("/") ? "\\" : "/");
 export const isAbsPath = (p) => typeof p === "string" && (p.startsWith("/") || winPath(p));
 // A filesystem root: "/", "C:\", "C:", "\\server\share".
-export const isRootPath = (p) => p === "/" || /^[A-Za-z]:[\\/]?$/.test(p ?? "") || /^\\\\[^\\/]+[\\/][^\\/]+[\\/]?$/.test(p ?? "");
-// The same place spelled one way, for comparing: Windows paths get "/" and an upper-case drive letter.
+export const isRootPath = (p) => (p = plainPath(p), p === "/" || /^[A-Za-z]:[\\/]?$/.test(p ?? "") || /^\\\\[^\\/]+[\\/][^\\/]+[\\/]?$/.test(p ?? ""));
+// The same place spelled one way, for comparing: Windows paths lose a \\?\ prefix (plainPath), get "/" and
+// an upper-case drive letter.
 export function pathKey(p) {
   if (!winPath(p)) return p;
+  p = plainPath(p);
   const k = p.replace(/\\/g, "/").replace(/^[a-z]:/, (d) => d.toUpperCase());
   return /^[A-Z]:\/$/.test(k) || k === "//" ? k : k.replace(/\/+$/, "");
 }
@@ -138,7 +145,8 @@ export function parentOf(p) {
 // A Windows argument path made absolute against `cwd` (~ is `home`), "."/".." resolved, spelled as norm()
 // does; null when it cannot be (a relative path without a Windows cwd, or drive-relative C:x).
 function winAbs(v, cwd, home) {
-  let p = v === "~" || /^~[\\/]/.test(v) ? (home ?? "~") + v.slice(1) : v;
+  let p = v === "~" || /^~[\\/]/.test(v) ? (home ?? "~") + v.slice(1) : plainPath(v);
+  cwd = plainPath(cwd);
   if (/^[\\/](?![\\/])/.test(p) && winPath(cwd) && /^[A-Za-z]:/.test(cwd)) p = cwd.slice(0, 2) + p; // \x: cwd's drive
   else if (!winPath(p)) {
     if (!winPath(cwd) || /^[A-Za-z]:(?![\\/])/.test(p)) return null; // C:x (drive-relative) is not followed

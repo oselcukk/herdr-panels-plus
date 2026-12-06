@@ -292,3 +292,19 @@ test("Windows scripts under pwsh: subs, notes, tail, sessions", { skip: !PWSH &&
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("cwdKey / sameCwd: Windows cwds without \\\\?\\ prefix, case or separator differences; POSIX exact", () => {
+  assert.ok(P.sameCwd("\\\\?\\D:\\a\\proj", "d:\\A\\Proj\\"));
+  assert.ok(P.sameCwd("\\\\?\\D:\\a\\proj", "D:/a/proj"));
+  assert.ok(P.sameCwd("\\\\?\\UNC\\srv\\share\\x", "\\\\SRV\\share\\x"));
+  assert.ok(P.sameCwd("\\\\?\\C:\\", "c:"));
+  assert.ok(P.sameCwd("C:/p", "C:\\p"));
+  assert.ok(!P.sameCwd("\\\\?\\D:\\a", "D:\\b"));
+  assert.ok(!P.sameCwd("\\\\?\\D:\\a", "/D:/a"));
+  assert.ok(P.sameCwd("/home/u/p", "/home/u/p"));
+  assert.ok(!P.sameCwd("/home/u/p", "/home/u/P"));
+  assert.ok(!P.sameCwd("/home/u/p", "/home/u/p/"), "POSIX stays exact, as before");
+  assert.ok(!P.sameCwd(null, null) && !P.sameCwd("", "") && !P.sameCwd(undefined, "/x"));
+  assert.equal(P.cwdKey("\\\\?\\D:\\A\\b\\"), "d:/a/b");
+  assert.equal(P.cwdKey("/A/b/"), "/A/b/");
+});

@@ -347,6 +347,18 @@ test("native Windows with the helper: one round gives Claude, Codex and Antigrav
   assert.equal(v.watches.size, 0, "no folder watch on the round path");
 });
 
+test("native Windows with the helper: a Codex thread whose cwd is stored as \\\\?\\C:\\p is matched to its terminal by folder", async () => {
+  for (const [cwd, match] of [["\\\\?\\C:\\p", true], ["\\\\?\\c:\\P\\", true], ["\\\\?\\C:\\elsewhere", false]]) {
+    // Only the Codex terminal, titled so the name match cannot apply: the folder decides.
+    const terms = [{ ...WTERMS[1], title: "codex" }];
+    const round = (args) => winRound(args).replace('"name":"Fix login","cwd":"C:/p"', `"name":null,"cwd":${JSON.stringify(cwd)}`);
+    herdr({ win: { platform: "windows" }, app: APP, terms, hcGet: (a) => ({ pid: WPIDS[a], created_ms: 0, cwd: "C:\\p" }), exec: winHelper({ round }) });
+    const { v, poll } = await view();
+    for (let i = 0; i < 2; i++) await poll();
+    assert.deepEqual(rowsOf(v, "t2"), match ? [["codex", "reviewer"]] : [], cwd);
+  }
+});
+
 test("native Windows, helper missing, blocked or another protocol: today's PowerShell path, looked for again after 10 minutes", async () => {
   for (const state of [{ gone: true }, { version: "V\t2\t9.0.0\tx64\n" }, { version: { code: 1, stdout: "" } }]) {
     const ps = (cmd, args) => {
