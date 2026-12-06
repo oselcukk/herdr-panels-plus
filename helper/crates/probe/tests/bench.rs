@@ -17,10 +17,14 @@ fn bench_round() {
             std::fs::write(&f, "{}\n").unwrap();
             // Old threads: last written days ago (spread so the newest-16 rule has an order to pick from).
             let age = Duration::from_secs(3 * 86400 + (d * 100 + i) as u64 * 60);
-            std::fs::File::options().write(true).open(&f).unwrap().set_modified(std::time::SystemTime::now() - age).unwrap();
+            let when = std::time::SystemTime::now() - age;
+            let times = std::os::windows::fs::FileTimesExt::set_created(std::fs::FileTimes::new().set_modified(when), when);
+            std::fs::File::options().write(true).open(&f).unwrap().set_times(times).unwrap();
         }
     }
-    let held = day.join("05").join(format!("rollout-2026-12-05T00-00-00-{:08x}-0000-0000-0000-{:012x}.jsonl", 5, 7));
+    // The held rollout is an old thread re-opened (resumed) by the holder: created and last written days
+    // ago, and the newest of them (Windows may not show the holder's write until it closes the file).
+    let held = day.join("00").join(format!("rollout-2026-12-00T00-00-00-{:08x}-0000-0000-0000-{:012x}.jsonl", 0, 0));
     let exe = cli(&home, "codex", &fakecli());
     let sleeper = cli(&home, "sleeper", &fakecli());
     let codex = spawn(&exe, &["app-server"], &[("FAKECLI_HOLD", held.display().to_string()), ("FAKECLI_WRITE", "1".into()), ("FAKECLI_SLEEP", "1800".into())]);
