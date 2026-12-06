@@ -4,6 +4,9 @@
 mod linux;
 #[cfg(windows)]
 mod win;
+// The `trash` verdict: pure, tested on every platform, used by `win::trash`.
+#[cfg_attr(not(all(windows, feature = "trash")), allow(dead_code))]
+mod verdict;
 
 use hpcore::argenc::decode;
 use hpcore::round::{Dirs, Host};
@@ -200,4 +203,15 @@ fn reveal(p: &str) -> (i32, String, String) {
 #[cfg(not(windows))]
 fn reveal(_p: &str) -> (i32, String, String) {
     (1, String::new(), "reveal is Windows only".into())
+}
+
+#[cfg(test)]
+mod tests {
+    // The release is 0.2.0; the protocol the mods' handshake checks stays 1.
+    #[test]
+    fn version_line() {
+        let v = super::version();
+        let f: Vec<&str> = v.trim_end().split('\t').collect();
+        assert_eq!(&f[..3], &["V", "1", "0.2.0"], "{v:?}");
+    }
 }

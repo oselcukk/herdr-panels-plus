@@ -265,6 +265,18 @@ fn t6_claude_subagents_notes_model() {
     assert!(s.stdout.starts_with(&format!("{}\t{{", f.pid)), "{}", s.stdout);
     let s2 = run(&["session", "0", &std::process::id().to_string()], &env, 20);
     assert!(s2.stdout.starts_with(&format!("{}\t", f.pid)), "{}", s2.stdout);
+    // The Claude folder it read (CLAUDE_CONFIG_DIR here), so the mod finds the transcript in the same place.
+    assert!(s.stdout.lines().any(|l| l == format!("D\t{}", c.display())), "{}", s.stdout);
+    let elsewhere = tmp("claude-config");
+    std::fs::create_dir_all(elsewhere.join("sessions")).unwrap();
+    std::fs::copy(c.join("sessions").join(format!("{}.json", f.pid)), elsewhere.join("sessions").join(format!("{}.json", f.pid))).unwrap();
+    let mut env2 = env.clone();
+    env2.retain(|(k, _)| *k != "CLAUDE_CONFIG_DIR");
+    env2.push(("CLAUDE_CONFIG_DIR", elsewhere.display().to_string()));
+    let s3 = run(&["session", &f.pid.to_string()], &env2, 20);
+    eprintln!("RESULT: t6 session with CLAUDE_CONFIG_DIR elsewhere: {:?}", s3.stdout);
+    assert!(s3.stdout.starts_with(&format!("{}\t{{", f.pid)), "{}", s3.stdout);
+    assert!(s3.stdout.lines().any(|l| l == format!("D\t{}", elsewhere.display())), "{}", s3.stdout);
     // edits on the same transcript, u:-encoded arguments.
     let mut h = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
     writeln!(h, "{{\"type\":\"assistant\",\"timestamp\":\"T9\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{{\"file_path\":\"c:\\\\Users\\\\me\\\\proj\\\\ü.rs\"}}}}]}}}}").unwrap();

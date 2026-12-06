@@ -82,6 +82,36 @@ test("native Windows, Claude: session -> edits -> roots through the helper; the 
   assert.deepEqual(shared.get("plus.projects").w1.project, "D:\\Work\\Repo");
 });
 
+test("native Windows, Claude: CLAUDE_CONFIG_DIR elsewhere: the transcript is read from the folder the helper named", async () => {
+  const mod = reset();
+  const seen = [];
+  const custom = "D:/ClaudeData";
+  const want = `D:/ClaudeData/projects/C--Users-me-launch/${sid}.jsonl`;
+  const s = standIn({
+    sub: {
+      // The helper found the session under CLAUDE_CONFIG_DIR and says where (D line).
+      session: () => `101\t${JSON.stringify({ sessionId: sid, cwd: LAUNCH })}\nD\t${custom}\n`,
+      // Only the transcript in that folder exists.
+      edits: (a) => {
+        seen.push(a);
+        const f = a[1];
+        return f && f.replace(/\\/g, "/").toLowerCase() === want.toLowerCase()
+          ? `F\t${f}\nE\t2026-12-06T01:01:00Z\tD:/Work/Repo/src/a.rs\nOFF\t10\n` : (f ? `F\t${f}\nOFF\t0\n` : "");
+      },
+      roots: (a) => a.map((d) => `${d.replace(/\\/g, "/")}\t${/work/i.test(d) ? "D:/Work/Repo" : ""}`).join("\n") + "\n",
+    },
+  });
+  const shared = herdr({
+    terms: [{ address: "w1", state: "live", program: { key: "claude" }, cwd: LAUNCH }],
+    get: { w1: { pid: 100, cwd: LAUNCH, foreground: { pid: 101, cwd: LAUNCH, argv: ["claude.exe"] } } },
+    focus: "w1", exec: s.exec,
+  });
+  await tick(mod);
+  assert.equal(seen[0][1].replace(/\\/g, "/"), want, JSON.stringify(seen[0]));
+  assert.equal(seen[0][0].replace(/\\/g, "/"), `D:/ClaudeData/projects/C--Users-me-launch/${sid}/subagents`);
+  assert.deepEqual(shared.get("plus.projects"), { w1: { open: LAUNCH, project: "D:\\Work\\Repo" } });
+});
+
 test("native Windows, Claude: an --add-dir repo is the project until an edit lands elsewhere", async () => {
   const mod = reset();
   const s = standIn({

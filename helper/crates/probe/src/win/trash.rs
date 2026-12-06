@@ -1,25 +1,34 @@
 //! `trash <path>`: the Recycle Bin, or Windows' own permanent-delete question (design §7, as changed by
 //! the user's decision of 2026-12-06): an item goes to the Recycle Bin; when Windows cannot recycle it (too
-//! big for the bin, the bin off for the volume or by policy, a volume without a bin), the shell's own
-//! "permanently delete?" warning asks the user, and the user decides. Never allowed: a permanent delete
-//! that Windows did not ask about; where Windows would not ask (the bin off and its delete confirmation
-//! off), the item is left in place (exit 2).
+//! big for the bin, the bin off for the volume or by policy, a volume without a bin), Windows' own question
+//! about deleting it for good asks the user, and the user decides. Never allowed: a permanent delete that
+//! Windows did not ask about as a permanent delete; where Windows would not ask, the item is left in place
+//! (exit 2).
 //!
-//! `IFileOperation` with the flags in `flags()` (each one's reason is there), plus:
+//! Two `IFileOperation`s at most, each with a progress sink and a window watcher; which question counts is
+//! decided by when it appeared, never by its (localised) text: see `crate::verdict`.
 //!
-//! - a progress sink: `PreDeleteItem` notes the transfer flags (TSF_DELETE_RECYCLE_IF_POSSIBLE or not) and,
-//!   with `BELT` on, vetoes (E_ABORT) a delete that will not recycle when no Windows question has been seen
-//!   yet; `PostDeleteItem` tells a Recycle Bin item (`psiNewlyCreated` set) from a permanent delete (null);
-//! - a watcher thread that lists this process's visible top-level windows every 10 ms while the operation
-//!   runs (FOF_SILENT: there is no progress window, so a new window is a shell question). It uses no call
-//!   that sends a window message, so it cannot block on the thread that shows the question.
+//! 1. The recycle pass (`RECYCLE_FLAGS`): `FOF_NOCONFIRMATION`, so Windows shows no "move to the Recycle
+//!    Bin?" and no up-front "permanently delete?" question; `FOF_WANTNUKEWARNING` keeps the one warning
+//!    that an item handed to the bin cannot be recycled after all (too big). A `PreDeleteItem` without
+//!    TSF_DELETE_RECYCLE_IF_POSSIBLE (the shell has decided not to recycle) is vetoed (E_ABORT).
+//! 2. After such a veto only, the permanent pass (`PERMANENT_FLAGS`): no FOF_ALLOWUNDO, so the shell is
+//!    asked to delete for good and any question it shows is about that. Its `PreDeleteItem` is vetoed
+//!    unless a question was seen first.
 //!
-//! Exit codes: 0 recycled; 3 Windows asked and the answer was No (or Cancel), left in place; 5 deleted
-//! for good after Windows asked and the user said Yes; 2 refused by the belt (would be permanent and
-//! Windows had not asked), left in place; 1 error, left in place; 4 deleted for good although no Windows
-//! question was seen (never expected; reported loudly).
+//! The watcher thread lists this process's visible top-level windows every 10 ms while an operation runs
+//! (FOF_SILENT: there is no progress window, so a new window is a shell question); the sink also lists them
+//! at each `PreDeleteItem` / `PostDeleteItem`, so it knows what was seen before that point. Listing uses no
+//! call that sends a window message, so it cannot block on the thread that shows the question.
+//!
+//! Exit codes: 0 recycled; 3 Windows asked about deleting it for good and the answer was No (or Cancel),
+//! left in place; 5 deleted for good after Windows asked about deleting it for good and the user said Yes;
+//! 2 refused (would be permanent and Windows did not ask about it), left in place; 1 error (also a delete
+//! that failed after a Yes, e.g. a locked file), left in place; 4 deleted for good although Windows did
+//! not ask about a permanent delete (never expected; reported loudly).
 
-use std::cell::Cell;
+use crate::verdict::{judge, veto, Pass, Record, Verdict};
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,39 +38,35 @@ use windows::Win32::Foundation::E_ABORT;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, FILEOPERATION_FLAGS,
-    FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetWindowThreadProcessId, InternalGetWindowText, IsWindowVisible,
 };
 
-/// The operation flags (PROTOCOL.md, "trash"):
-/// - FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE: recycle when the volume can.
-/// - FOFX_ADDUNDORECORD: Explorer's Undo knows about it.
-/// - FOF_WANTNUKEWARNING: "Send a warning if a file or folder is being destroyed during a delete
-///   operation rather than recycled" (Microsoft, IFileOperation::SetOperationFlags): the "too big to
-///   recycle" question.
-/// - no FOF_NOCONFIRMATION: with it, Windows deleted for good without asking on \\localhost\C$ (no bin)
-///   too, not only with the bin off (CI runners, run 47597403300); FOF_WANTNUKEWARNING only "partially
-///   overrides" it (Microsoft) and kept the too-big question alone. Without it Windows asks "permanently
-///   delete?" for a volume without a bin and "too big to recycle?" whatever the bin's "Display delete
-///   confirmation dialog" setting; with that setting on it also asks "move to the Recycle Bin?" and, for a
-///   bin that is off (NukeOnDelete, NoRecycleFiles), "permanently delete?". With the setting off (Windows'
-///   default) and the bin off, Windows deletes for good without a question (run 47598572669, belt off):
-///   the belt refuses that delete (exit 2).
+/// The recycle pass (PROTOCOL.md, "trash"):
+/// - FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE: recycle when the volume can; FOFX_ADDUNDORECORD: Explorer's Undo.
+/// - FOF_NOCONFIRMATION: no question before the shell starts, so the only window it can show is the next one
+///   (the mod asked its own "Move … to the Recycle Bin?" already).
+/// - FOF_WANTNUKEWARNING: "Send a warning if a file or folder is being destroyed during a delete operation
+///   rather than recycled" (Microsoft, IFileOperation::SetOperationFlags). With FOF_NOCONFIRMATION it still
+///   showed the too-big question on both runners (run 47597403300), after PreDeleteItem; the other no-bin
+///   cases came to PreDeleteItem without TSF_DELETE_RECYCLE_IF_POSSIBLE and no question (vetoed here).
 /// - FOF_SILENT: no progress window, so every new window of ours is a question (the watcher).
-/// - FOF_NOERRORUI: errors (a locked file, ...) come back to us; the mod shows them.
-/// - FOFX_EARLYFAILURE: stop at the first error.
-fn flags() -> u32 {
-    FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0 | FOFX_ADDUNDORECORD.0 | FOF_WANTNUKEWARNING.0 | FOF_SILENT.0 | FOF_NOERRORUI.0 | FOFX_EARLYFAILURE.0
-}
+/// - FOF_NOERRORUI: errors (a locked file, ...) come back to us; the mod shows them. FOFX_EARLYFAILURE.
+const RECYCLE_FLAGS: u32 = FOF_ALLOWUNDO.0
+    | FOFX_RECYCLEONDELETE.0
+    | FOFX_ADDUNDORECORD.0
+    | FOF_WANTNUKEWARNING.0
+    | FOF_NOCONFIRMATION.0
+    | FOF_SILENT.0
+    | FOF_NOERRORUI.0
+    | FOFX_EARLYFAILURE.0;
 
-/// The belt: `PreDeleteItem` vetoes a delete that will not recycle (no TSF_DELETE_RECYCLE_IF_POSSIBLE)
-/// while no Windows question has been seen, so Windows cannot delete for good without asking. On the CI
-/// runners every question Windows asks for such a delete came before `PreDeleteItem` (the shell asks first,
-/// then deletes); a no-recycle `PreDeleteItem` without one was always followed by a silent permanent delete.
-const BELT: bool = true;
+/// The permanent pass: a delete without FOF_ALLOWUNDO (as Shift+Delete) and without FOF_NOCONFIRMATION, so
+/// the shell's own confirmation, if it shows one, is about deleting for good.
+const PERMANENT_FLAGS: u32 = FOF_SILENT.0 | FOF_NOERRORUI.0 | FOFX_EARLYFAILURE.0;
 
 /// A window of ours that the watcher saw: when (ms after the operation started), class, title, and the
 /// texts of its child windows (classic dialogs; DirectUI dialogs keep theirs inside).
@@ -73,42 +78,56 @@ struct Seen {
     texts: Vec<String>,
 }
 
+/// The windows seen so far in one operation (shared by the watcher thread and the sink).
+#[derive(Default)]
+struct Windows {
+    known: Vec<isize>,
+    seen: Vec<Seen>,
+}
+
+type State = Arc<Mutex<Windows>>;
+
+/// List our windows now; new ones are recorded. Returns how many were seen in this operation so far.
+fn scan(st: &State, t0: Instant) -> usize {
+    let now = our_windows();
+    let Ok(mut s) = st.lock() else { return 0 };
+    for h in now {
+        if !s.known.contains(&h) {
+            s.known.push(h);
+            let w = describe(h, t0);
+            s.seen.push(w);
+        }
+    }
+    s.seen.len()
+}
+
 struct Watch {
-    seen: Arc<Mutex<Vec<Seen>>>,
+    state: State,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watch {
     fn start(t0: Instant) -> Watch {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        // Windows that were there before the operation are not questions.
+        let state: State = Arc::new(Mutex::new(Windows { known: our_windows(), seen: Vec::new() }));
         let stop = Arc::new(AtomicBool::new(false));
-        let before = our_windows();
-        let (s, st) = (seen.clone(), stop.clone());
+        let (s, st) = (state.clone(), stop.clone());
         let thread = std::thread::spawn(move || {
-            let mut known: Vec<isize> = before;
             while !st.load(Ordering::SeqCst) {
-                for h in our_windows() {
-                    if known.contains(&h) {
-                        continue;
-                    }
-                    known.push(h);
-                    let w = describe(h, t0);
-                    if let Ok(mut v) = s.lock() {
-                        v.push(w);
-                    }
-                }
+                scan(&s, t0);
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
-        Watch { seen, stop, thread: Some(thread) }
+        Watch { state, stop, thread: Some(thread) }
     }
-    fn finish(mut self) -> Vec<Seen> {
+    fn finish(mut self, t0: Instant) -> Vec<Seen> {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        self.seen.lock().map(|v| v.clone()).unwrap_or_default()
+        scan(&self.state, t0);
+        self.state.lock().map(|v| v.seen.clone()).unwrap_or_default()
     }
 }
 
@@ -170,15 +189,13 @@ fn describe(h: isize, t0: Instant) -> Seen {
 
 #[implement(IFileOperationProgressSink)]
 struct Sink {
+    pass: Pass,
     t0: Instant,
-    asked: Arc<Mutex<Vec<Seen>>>,
+    state: State,
+    rec: RefCell<Record>,
     pre: Cell<u32>,
     pre_at: Cell<Option<u128>>,
-    vetoed: Cell<u32>,
-    recycled: Cell<u32>,
-    no_bin: Cell<u32>,
     post_at: Cell<Option<u128>>,
-    failed: Cell<Option<HRESULT>>,
     flags: Cell<u32>,
 }
 
@@ -208,28 +225,37 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         Ok(())
     }
     fn PreDeleteItem(&self, dwflags: u32, _item: Ref<IShellItem>) -> WinResult<()> {
+        let n = scan(&self.state, self.t0);
         self.pre.set(self.pre.get() + 1);
         if self.pre_at.get().is_none() {
             self.pre_at.set(Some(self.t0.elapsed().as_millis()));
         }
         self.flags.set(self.flags.get() | dwflags);
-        let asked = self.asked.lock().map(|v| !v.is_empty()).unwrap_or(false);
-        if BELT && dwflags & (TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) == 0 && !asked {
-            self.vetoed.set(self.vetoed.get() + 1);
+        let mut r = self.rec.borrow_mut();
+        if r.pre.is_none() {
+            r.pre = Some((dwflags, n));
+        }
+        if veto(self.pass, dwflags, n) {
+            r.vetoed += 1;
             return Err(E_ABORT.into());
         }
         Ok(())
     }
     fn PostDeleteItem(&self, _: u32, _item: Ref<IShellItem>, hrdelete: HRESULT, newly: Ref<IShellItem>) -> WinResult<()> {
+        let n = scan(&self.state, self.t0);
         self.post_at.set(Some(self.t0.elapsed().as_millis()));
+        let mut r = self.rec.borrow_mut();
         if hrdelete.is_ok() {
             if newly.is_null() {
-                self.no_bin.set(self.no_bin.get() + 1);
+                r.nobin += 1;
+                if r.nobin_windows.is_none() {
+                    r.nobin_windows = Some(n);
+                }
             } else {
-                self.recycled.set(self.recycled.get() + 1);
+                r.recycled += 1;
             }
-        } else {
-            self.failed.set(Some(hrdelete));
+        } else if !(r.vetoed > 0 && hrdelete == E_ABORT) && r.failed.is_none() {
+            r.failed = Some(hrdelete.0 as u32);
         }
         Ok(())
     }
@@ -275,7 +301,7 @@ pub fn trash(path: &str) -> Outcome {
     if std::fs::symlink_metadata(&abs).is_err() {
         return out(1, format!("no such file or folder: {path}"));
     }
-    match run(&abs) {
+    match both(&abs) {
         Ok(o) => o,
         Err(e) => {
             if std::fs::symlink_metadata(&abs).is_err() {
@@ -287,9 +313,28 @@ pub fn trash(path: &str) -> Outcome {
     }
 }
 
-fn run(abs: &Path) -> WinResult<Outcome> {
+/// The recycle pass; the permanent pass only when the first one's veto says the shell will not recycle.
+fn both(abs: &Path) -> WinResult<Outcome> {
     // SAFETY: COM is initialised once on this thread, single-threaded apartment as the shell needs.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
+    let (r1, d1) = run(abs, Pass::Recycle)?;
+    let exists = std::fs::symlink_metadata(abs).is_ok();
+    match judge(Pass::Recycle, &r1, exists) {
+        Verdict::Exit(code, why) => Ok(out(code, format!("{why}: {} (recycle pass: {d1})", abs.display()))),
+        Verdict::NextPass => {
+            let (r2, d2) = run(abs, Pass::Permanent)?;
+            let exists = std::fs::symlink_metadata(abs).is_ok();
+            let (code, why) = match judge(Pass::Permanent, &r2, exists) {
+                Verdict::Exit(c, w) => (c, w),
+                Verdict::NextPass => (1, "error: no further pass"),
+            };
+            Ok(out(code, format!("{why}: {} (recycle pass, vetoed: {d1}; permanent pass: {d2})", abs.display())))
+        }
+    }
+}
+
+/// One operation: its record for `crate::verdict` and a one-line description for stderr.
+fn run(abs: &Path, pass: Pass) -> WinResult<(Record, String)> {
     let p = HSTRING::from(abs.as_os_str());
     // SAFETY: plain COM calls on interfaces we own; arguments outlive each call.
     let item: IShellItem = unsafe { SHCreateItemFromParsingName(&p, None)? };
@@ -297,22 +342,21 @@ fn run(abs: &Path) -> WinResult<Outcome> {
     let t0 = Instant::now();
     let watch = Watch::start(t0);
     let sink = ComObject::new(Sink {
+        pass,
         t0,
-        asked: watch.seen.clone(),
+        state: watch.state.clone(),
+        rec: RefCell::new(Record::default()),
         pre: Cell::new(0),
         pre_at: Cell::new(None),
-        vetoed: Cell::new(0),
-        recycled: Cell::new(0),
-        no_bin: Cell::new(0),
         post_at: Cell::new(None),
-        failed: Cell::new(None),
         flags: Cell::new(0),
     });
     let iface: IFileOperationProgressSink = sink.to_interface();
+    let flags = if pass == Pass::Recycle { RECYCLE_FLAGS } else { PERMANENT_FLAGS };
     // SAFETY: as above.
     let performed = (|| -> WinResult<()> {
         unsafe {
-            op.SetOperationFlags(FILEOPERATION_FLAGS(flags()))?;
+            op.SetOperationFlags(FILEOPERATION_FLAGS(flags))?;
             let cookie = op.Advise(&iface)?;
             op.DeleteItem(&item, None)?;
             let r = op.PerformOperations();
@@ -322,9 +366,14 @@ fn run(abs: &Path) -> WinResult<Outcome> {
     })();
     // SAFETY: as above.
     let aborted = unsafe { op.GetAnyOperationsAborted() }.map(|b| b.as_bool()).unwrap_or(false);
-    let seen = watch.finish();
-    let exists = std::fs::symlink_metadata(abs).is_ok();
-    let asked = !seen.is_empty();
+    let seen = watch.finish(t0);
+    let mut rec = sink.rec.borrow().clone();
+    rec.performed = match &performed {
+        Ok(()) => 0,
+        Err(e) => e.code().0 as u32,
+    };
+    rec.aborted = aborted;
+    rec.windows = seen.len();
     let windows = seen
         .iter()
         .map(|w| format!("@{}ms [{}] \"{}\"{}", w.at, w.class, w.title, if w.texts.is_empty() { String::new() } else { format!(" {:?}", w.texts) }))
@@ -332,36 +381,21 @@ fn run(abs: &Path) -> WinResult<Outcome> {
         .join("; ");
     let ms = |v: Option<u128>| v.map(|m| format!("{m}ms")).unwrap_or_else(|| "-".into());
     let detail = format!(
-        "pre={} pre@{} flags={:#x} vetoed={} recycled={} nobin={} post@{} aborted={} hr={} windows={}",
+        "op={:#x} pre={} pre@{} flags={:#x} windows@pre={} vetoed={} recycled={} nobin={} windows@nobin={} post@{} aborted={} hr={:#010x} failed={} windows={}",
+        flags,
         sink.pre.get(),
         ms(sink.pre_at.get()),
         sink.flags.get(),
-        sink.vetoed.get(),
-        sink.recycled.get(),
-        sink.no_bin.get(),
+        rec.pre.map(|p| p.1.to_string()).unwrap_or_else(|| "-".into()),
+        rec.vetoed,
+        rec.recycled,
+        rec.nobin,
+        rec.nobin_windows.map(|n| n.to_string()).unwrap_or_else(|| "-".into()),
         ms(sink.post_at.get()),
         aborted,
-        match (&performed, sink.failed.get()) {
-            (Err(e), _) => format!("{:#010x}", e.code().0 as u32),
-            (Ok(()), Some(h)) => format!("{:#010x}", h.0 as u32),
-            _ => "0".into(),
-        },
-        if asked { windows } else { "none".into() }
+        rec.performed,
+        rec.failed.map(|h| format!("{h:#010x}")).unwrap_or_else(|| "-".into()),
+        if seen.is_empty() { "none".into() } else { windows }
     );
-    if !exists {
-        if sink.recycled.get() > 0 && sink.no_bin.get() == 0 && performed.is_ok() {
-            return Ok(out(0, format!("recycled ({detail})")));
-        }
-        if asked {
-            return Ok(out(5, format!("deleted for good after Windows asked and the answer was yes: {} ({detail})", abs.display())));
-        }
-        return Ok(out(4, format!("DELETED WITHOUT A RECYCLE BIN ITEM AND WITHOUT A WINDOWS QUESTION: {} ({detail})", abs.display())));
-    }
-    if sink.vetoed.get() > 0 {
-        return Ok(out(2, format!("refused: the delete would be permanent and Windows did not ask; left in place ({detail})")));
-    }
-    if asked {
-        return Ok(out(3, format!("kept: Windows asked and the answer was no; left in place ({detail})")));
-    }
-    Ok(out(1, format!("not recycled; left in place ({detail})")))
+    Ok((rec, detail))
 }

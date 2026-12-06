@@ -178,7 +178,7 @@ export async function trashEntry(target) {
     // Never another way to delete: a helper that fails leaves the item alone. The timeout is long because
     // Windows' question waits for the user; ending the helper closes the question and deletes nothing.
     try { r = await H.run(h, ["trash", H.enc(target.path)], { timeout: TRASH_TIMEOUT }); }
-    catch (e) { throw new Error(`Not deleted: the Recycle Bin helper did not run (${e?.message ?? e}); nothing else was tried`); }
+    catch (e) { throw new Error(await lostResult(target.path, pl.ops, e?.message ?? e)); }
     const o = F.trashOutcome(r.code, r.stderr?.trim() || r.stdout?.trim());
     if (o.error) {
       if (o.gone !== false) changed(null, target.path);
@@ -196,6 +196,17 @@ export async function trashEntry(target) {
 }
 // How long Delete waits for the helper, Windows' question included.
 const TRASH_TIMEOUT = 15 * 60 * 1000;
+
+// The helper's answer was lost (it did not start, timed out, or its result could not be read): how far the shell
+// got is unknown, so look instead of guessing. Gone: deleted or in the Recycle Bin, which one is unknown (the
+// listing refreshes). Still there: not deleted. Nothing else is tried either way.
+async function lostResult(path, ops, why) {
+  const present = await exists(path, null, ops).catch(() => null);
+  if (present === true) return `Not deleted: the Recycle Bin helper did not report back (${why}); the item is still there and nothing else was tried`;
+  changed(null, path);
+  if (present === false) return `Deleted or moved to the Recycle Bin; the result is unknown: the Recycle Bin helper did not report back (${why}). Look in the Recycle Bin`;
+  return `Result unknown: the Recycle Bin helper did not report back (${why}) and the item could not be checked; check whether it is still there`;
+}
 
 export async function reveal(target) {
   const pl = placeOf(target);

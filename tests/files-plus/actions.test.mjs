@@ -145,14 +145,43 @@ test("native Windows Delete: the helper may wait for Windows' question (long tim
   assert.ok(opts?.timeout >= 10 * 60 * 1000, JSON.stringify(opts));
 });
 
-test("native Windows Delete: a helper that cannot start or times out deletes nothing and tries nothing else", async () => {
+test("native Windows Delete: a lost helper result is checked, not assumed (still there: not deleted)", async () => {
   const { A, s } = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: () => { throw new Error("timed out"); } } });
-  await assert.rejects(A.trashEntry(file), /Not deleted: the Recycle Bin helper did not run \(timed out\)/);
-  assert.ok(s.calls.every((c) => isHelper(c.cmd)));
+  // The exists check (PowerShell exit 0) says the item is still there.
+  const exec = globalThis.__herdr.exec;
+  globalThis.__herdr.exec = async (cmd, args, o) => (cmd === "powershell" ? (s.calls.push({ cmd, args, opts: o }), { code: 0, stdout: "", stderr: "" }) : exec(cmd, args, o));
+  const before = A.bus().dirty;
+  await assert.rejects(A.trashEntry(file), /Not deleted: the Recycle Bin helper did not report back \(timed out\); the item is still there/);
+  assert.equal(A.bus().dirty, before, "nothing changed: no refresh");
+  // Only the helper and the exists check ran; trash was asked once.
+  assert.ok(s.calls.every((c) => isHelper(c.cmd) || c.cmd === "powershell"));
+  assert.ok(powershells(s).every((c) => !/Remove-Item|VisualBasic|Delete/.test(c.args.at(-1))));
+  assert.equal(s.helperCalls().filter((c) => c.args[0] === "trash").length, 1, "trash asked once");
   // That helper is off now: the next Delete is refused before it runs.
   const n = s.calls.length;
   await assert.rejects(A.trashEntry(file), /not available/);
   assert.equal(s.calls.length, n);
+});
+
+test("native Windows Delete: the item went but the helper's result was lost: not \"Not deleted\"", async () => {
+  // hpp-xplat-adv2 #2: the shell deleted (or recycled) the item, then exec rejected (timeout).
+  let present = true;
+  const { A, s } = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: () => { present = false; throw new Error("timed out"); } } });
+  const exec = globalThis.__herdr.exec;
+  globalThis.__herdr.exec = async (cmd, args, o) => (cmd === "powershell" ? (s.calls.push({ cmd, args, opts: o }), { code: present ? 0 : 1, stdout: "", stderr: "" }) : exec(cmd, args, o));
+  const before = A.bus().dirty;
+  const err = await A.trashEntry(file).then(() => null, (e) => e);
+  assert.ok(err, "an error is shown");
+  assert.doesNotMatch(err.message, /Not deleted/);
+  assert.match(err.message, /Deleted or moved to the Recycle Bin; the result is unknown/);
+  assert.ok(A.bus().dirty > before, "the listing refreshes");
+  assert.equal(A.bus().gone, file.path);
+  assert.equal(s.helperCalls().filter((c) => c.args[0] === "trash").length, 1, "trash asked once");
+  // The check itself fails: unknown, never "Not deleted".
+  const b = await windows({ version: "V\t1\t0.3.0\tx64\ttrash", sub: { trash: () => { throw new Error("timed out"); } } });
+  const exec2 = globalThis.__herdr.exec;
+  globalThis.__herdr.exec = async (cmd, args, o) => (cmd === "powershell" ? { code: 9, stdout: "", stderr: "boom" } : exec2(cmd, args, o));
+  await assert.rejects(b.A.trashEntry(file), /Result unknown: .*check whether it is still there/);
 });
 
 test("native Windows Delete: the shown folder and drive roots are refused before the helper runs", async () => {

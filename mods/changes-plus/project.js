@@ -242,16 +242,21 @@ async function tick(s, mod) {
       term.sessionAt = now;
       const r = h ? await P.run(h, ["session", ...[term.fg, term.pid].filter((p) => p != null && p !== "").map(String)], { timeout: 15000 }).catch(() => null)
         : await exec("sh", ["-c", SESSION_SCRIPT, "plus", String(term.fg ?? ""), String(term.pid ?? "")], { on }).catch(() => null);
-      const line = (r?.stdout ?? "").split("\n").find((x) => x.includes("\t") && !(h && meta(x)));
+      const lines = (r?.stdout ?? "").split("\n").map((x) => (h ? x.replace(/\r$/, "") : x));
+      // The helper names the Claude folder it read the session from (CLAUDE_CONFIG_DIR or ~/.claude): "D\t<dir>".
+      const cdir = h ? lines.find((x) => x.startsWith("D\t"))?.slice(2) : null;
+      const line = lines.find((x) => x.includes("\t") && !(h && (meta(x) || x.startsWith("D\t"))));
       let ses = null;
       try { ses = line ? JSON.parse(line.slice(line.indexOf("\t") + 1)) : null; } catch {}
       if (ses?.sessionId && ses.cwd) {
         if (ses.sessionId !== term.sid) { term.files = new Map(); }
         term.sid = ses.sessionId; term.scwd = ses.cwd;
+        term.claude = cdir ? fromHelper(cdir) : null;
       } else { term.sid = null; }
     }
     if (term.sid) {
-      const dir = h ? [".claude", "projects", slugOf(term.scwd)].reduce(L.joinPath, H) : `${H}/.claude/projects/${slugOf(term.scwd)}`;
+      // The transcript sits beside the session file the helper found: its Claude folder, else ~/.claude.
+      const dir = h ? ["projects", slugOf(term.scwd)].reduce(L.joinPath, term.claude || L.joinPath(H, ".claude")) : `${H}/.claude/projects/${slugOf(term.scwd)}`;
       files = [h ? L.joinPath(dir, `${term.sid}.jsonl`) : `${dir}/${term.sid}.jsonl`];
       sub = h ? [term.sid, "subagents"].reduce(L.joinPath, dir) : `${dir}/${term.sid}/subagents`;
       bgDirs.push(term.scwd);
