@@ -186,7 +186,8 @@ pub fn args_of(p: &Proc) -> String {
             words.push(norm_word(w));
         }
     }
-    words.join(" ")
+    // As `ps` prints it: no trailing blanks (an empty last argument leaves none).
+    words.join(" ").trim_end().to_string()
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ fn bench_round() {
     let held = day.join("05").join(format!("rollout-2026-12-05T00-00-00-{:08x}-0000-0000-0000-{:012x}.jsonl", 5, 7));
     let exe = cli(&home, "codex", &fakecli());
     let sleeper = cli(&home, "sleeper", &fakecli());
-    let codex = spawn(&exe, &["app-server"], &[("FAKECLI_HOLD", held.display().to_string())]);
+    let codex = spawn(&exe, &["app-server"], &[("FAKECLI_HOLD", held.display().to_string()), ("FAKECLI_WRITE", "1".into())]);
     let base = procs().len();
     let mut fakes = Vec::new();
     while base + fakes.len() < 300 {
@@ -32,13 +32,26 @@ fn bench_round() {
     let env = home_env(&home);
     let args = [format!("X:{}", codex.pid), format!("E:{}", codex.pid)];
     let a: Vec<&str> = std::iter::once("round").chain(args.iter().map(String::as_str)).collect();
-    let warm = run(&a, &env, 30);
-    assert!(warm.tagged("F").len() == 1, "{}", warm.stdout.lines().filter(|l| !l.starts_with("P ")).collect::<Vec<_>>().join("\n"));
+    let mut tenv = env.clone();
+    tenv.push(("HERDRPLUS_PROBE_TIMING", "1".into()));
+    let warm = run(&a, &tenv, 30);
+    eprintln!("RESULT: bench timing of one round:\n{}", warm.stderr);
     let mut t: Vec<Duration> = (0..40).map(|_| run(&a, &env, 30).took).collect();
     t.sort();
     let p50 = t[t.len() / 2];
     let p95 = t[t.len() * 95 / 100];
     eprintln!("RESULT: bench {n} processes, 2000 rollouts: p50 {p50:?} p95 {p95:?} max {:?}", t.last().unwrap());
+    // What the candidate filter saves: every rollout written since the holder started, so all 2,000 are asked.
+    let t = std::time::Instant::now();
+    for d in 0..20 {
+        for i in 0..100 {
+            let f = day.join(format!("{d:02}")).join(format!("rollout-2026-12-{d:02}T00-00-00-{:08x}-0000-0000-0000-{:012x}.jsonl", d, i));
+            let _ = std::fs::OpenOptions::new().append(true).open(&f).and_then(|mut h| std::io::Write::write_all(&mut h, b"\n"));
+        }
+    }
+    let all = run(&a, &tenv, 60);
+    eprintln!("RESULT: bench with all 2000 rollouts written since the holder started ({:?} to touch): round took {:?}\n{}", t.elapsed(), all.took, all.stderr);
+    assert!(warm.tagged("F").len() == 1, "{}", warm.stdout.lines().filter(|l| !l.starts_with("P ")).collect::<Vec<_>>().join("\n"));
     drop(fakes);
     assert!(p95 < Duration::from_millis(150), "p95 {p95:?}");
 }

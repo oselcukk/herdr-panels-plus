@@ -50,7 +50,11 @@ fn t1_codex_exec_rollout_env_db() {
     let home = tmp("codex");
     let (parent, _child, _db) = codex_home(&home);
     let exe = cli(&home, "codex", &fakecli());
-    let f = spawn(&exe, &["exec", "task one", "-m", "gpt-x"], &[("HC_TERMINAL_ID", "t42".into()), ("FAKECLI_HOLD", parent.display().to_string())]);
+    let f = spawn(
+        &exe,
+        &["exec", "task one", "-m", "gpt-x"],
+        &[("HC_TERMINAL_ID", "t42".into()), ("FAKECLI_HOLD", parent.display().to_string()), ("FAKECLI_WRITE", "1".into())],
+    );
     let env = home_env(&home);
     let o = run(&["round", &format!("X:{}", f.pid), &format!("E:{}", f.pid)], &env, 20);
     eprintln!("RESULT: t1 round took {:?}\n{}", o.took, o.stdout.lines().filter(|l| !l.starts_with("P ")).collect::<Vec<_>>().join("\n"));
@@ -78,6 +82,12 @@ fn t1_codex_exec_rollout_env_db() {
     let wp = w.iter().find(|x| x[1] == parent.display().to_string()).expect("W for the parent rollout, path unchanged");
     assert!(wp[2].parse::<u64>().unwrap() > 1_700_000_000);
     assert_eq!(wp[3], "\"type\":\"task_started\"");
+    // Limitation of the candidate filter (round.rs codex_candidates_since): a rollout held open but not
+    // written since the holder started is still found while it is among the newest 64.
+    let idle = spawn(&exe, &["app-server"], &[("FAKECLI_HOLD", parent.display().to_string())]);
+    let o = run(&["round", &format!("X:{}", idle.pid)], &env, 20);
+    eprintln!("RESULT: t1 idle holder (not written since start) F lines: {:?}", o.tagged("F"));
+    assert_eq!(o.tagged("F"), vec![vec!["F", PARENT]]);
     assert!(w.iter().any(|x| x[3] == "\"type\":\"task_complete\""));
     // codex-threads finds the same without being told the pid.
     let ct = run(&["codex-threads"], &env, 20);
@@ -194,7 +204,7 @@ fn t5_blocked_pipe_reader_does_not_hang() {
     let home = tmp("pipe");
     let (parent, _c, _db) = codex_home(&home);
     let exe = cli(&home, "codex", &fakecli());
-    let f = spawn(&exe, &["exec", "pipe"], &[("FAKECLI_PIPE", "1".into()), ("FAKECLI_HOLD", parent.display().to_string())]);
+    let f = spawn(&exe, &["exec", "pipe"], &[("FAKECLI_PIPE", "1".into()), ("FAKECLI_HOLD", parent.display().to_string()), ("FAKECLI_WRITE", "1".into())]);
     let o = run(&["round", &format!("X:{}", f.pid), &format!("G:{}", f.pid), &format!("E:{}", f.pid)], &home_env(&home), 10);
     eprintln!("RESULT: t5 round with a pipe-blocked child took {:?} (code {})", o.took, o.code);
     assert_eq!(o.code, 0);

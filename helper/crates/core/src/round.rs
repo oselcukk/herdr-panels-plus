@@ -80,6 +80,7 @@ pub fn round(host: &dyn Host, dirs: &Dirs, header: &str, args: &[String]) -> Str
     let mut out = String::with_capacity(64 * 1024);
     out.push_str(header);
     let now = host.now();
+    let t0 = std::time::Instant::now();
     let table = match host.table() {
         Ok(t) => Some(t),
         Err(e) => {
@@ -87,6 +88,7 @@ pub fn round(host: &dyn Host, dirs: &Dirs, header: &str, args: &[String]) -> Str
             None
         }
     };
+    timing("table", t0, &table.as_ref().map(|t| format!("{} processes", t.procs.len())).unwrap_or_default());
     if let Some(t) = &table {
         t.p_lines(now, &mut out);
         let sessions = dirs.claude.join("sessions");
@@ -159,7 +161,9 @@ pub fn round(host: &dyn Host, dirs: &Dirs, header: &str, args: &[String]) -> Str
         }
     }
     if !xp.is_empty() {
-        codex(&mut out, host, dirs, &xp, true);
+        let t = std::time::Instant::now();
+        codex(&mut out, host, dirs, &xp, true, table.as_ref());
+        timing("codex", t, "");
     }
     if !gp.is_empty() {
         agy(&mut out, host, dirs, &gp, &known);
@@ -242,6 +246,40 @@ pub fn rollout_id(path: &Path) -> Option<String> {
     is_uuid(id).then(|| id.to_string())
 }
 
+/// `HERDRPLUS_PROBE_TIMING` set: section timings on stderr (debugging and the benchmark).
+pub fn timing(what: &str, t: std::time::Instant, extra: &str) {
+    if std::env::var_os("HERDRPLUS_PROBE_TIMING").is_some() {
+        eprintln!("timing\t{what}\t{:.1}ms\t{extra}", t.elapsed().as_secs_f64() * 1000.0);
+    }
+}
+
+/// Rollouts always asked about regardless of age (the newest by mtime).
+pub const NEWEST_ROLLOUTS: usize = 64;
+/// Slack under the earliest holder's start for "written since it started".
+pub const SINCE_SLACK: f64 = 60.0;
+
+/// Every `rollout-*.jsonl` under `<codex>/sessions` (depth-limited). With `since` (the earliest
+/// creation time of the processes asked about), only rollouts written after it (less a minute) and the
+/// [`NEWEST_ROLLOUTS`] newest: a file a process holds open was created or appended by it after it
+/// started. Asking about every rollout costs about a millisecond each on Windows (benchmark).
+pub fn codex_candidates_since(codex: &Path, since: Option<f64>) -> Vec<(PathBuf, bool)> {
+    let all = codex_candidates(codex);
+    let Some(since) = since else { return all };
+    let mut v: Vec<(f64, PathBuf)> = all
+        .into_iter()
+        .map(|(p, _)| {
+            let m = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0.0, |d| d.as_secs_f64());
+            (m, p)
+        })
+        .collect();
+    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+    v.into_iter().enumerate().filter(|(i, (m, _))| *i < NEWEST_ROLLOUTS || *m >= since - SINCE_SLACK).map(|(_, (_, p))| (p, false)).collect()
+}
+
 /// Every `rollout-*.jsonl` under `<codex>/sessions` (depth-limited).
 pub fn codex_candidates(codex: &Path) -> Vec<(PathBuf, bool)> {
     let mut out = Vec::new();
@@ -297,16 +335,30 @@ pub fn agy_candidates(agy: &Path) -> Vec<(PathBuf, bool)> {
     out
 }
 
-/// Thread ids of the rollouts `pids` hold open, sorted.
-pub fn open_rollouts(host: &dyn Host, dirs: &Dirs, pids: &[u32]) -> Result<Vec<String>, String> {
-    let held = host.open_files(pids, &mut || codex_candidates(&dirs.codex))?;
+/// Thread ids of the rollouts `pids` hold open, sorted. `since`: see [`codex_candidates_since`].
+pub fn open_rollouts(host: &dyn Host, dirs: &Dirs, pids: &[u32], since: Option<f64>) -> Result<Vec<String>, String> {
+    let t = std::time::Instant::now();
+    let mut n = 0;
+    let held = host.open_files(pids, &mut || {
+        let c = codex_candidates_since(&dirs.codex, since);
+        n = c.len();
+        timing("codex-candidates", t, &format!("{} files", c.len()));
+        c
+    })?;
+    timing("codex-open", t, &format!("{n} candidates"));
     let ids: BTreeSet<String> = held.iter().filter_map(|(_, p)| rollout_id(p)).collect();
     Ok(ids.into_iter().collect())
 }
 
+/// The earliest creation time of `pids` (None when any is unknown).
+fn earliest(table: Option<&Table>, pids: &[u32]) -> Option<f64> {
+    let t = table?;
+    pids.iter().map(|p| t.get(*p).and_then(|x| x.start)).try_fold(f64::INFINITY, |a, s| s.map(|s| a.min(s))).filter(|v| v.is_finite())
+}
+
 /// The X section: `F`, `Q`, and with `w` the `W` lines.
-pub fn codex(out: &mut String, host: &dyn Host, dirs: &Dirs, pids: &[u32], w: bool) {
-    let ids = match open_rollouts(host, dirs, pids) {
+pub fn codex(out: &mut String, host: &dyn Host, dirs: &Dirs, pids: &[u32], w: bool, table: Option<&Table>) {
+    let ids = match open_rollouts(host, dirs, pids, earliest(table, pids)) {
         Ok(i) => i,
         Err(e) => return failed(out, "codex-open", &e),
     };
@@ -378,7 +430,7 @@ pub fn codex_threads(host: &dyn Host, dirs: &Dirs, header: &str) -> String {
             if pids.is_empty() {
                 line(&mut out, &["Q", "[]"]);
             } else {
-                codex(&mut out, host, dirs, &pids, false);
+                codex(&mut out, host, dirs, &pids, false, Some(&t));
             }
         }
     }

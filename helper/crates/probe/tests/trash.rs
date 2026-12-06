@@ -83,50 +83,59 @@ fn item(dir: &Path, name: &str, bytes: usize) -> PathBuf {
 fn trash(p: &Path) -> Out {
     let o = run(&["trash", &enc(&p.display().to_string())], &[], 120);
     eprintln!("RESULT: trash {} -> code {} in {:?}; {}", p.display(), o.code, o.took, o.stderr.trim());
-    assert_ne!(o.code, 4, "PERMANENT DELETE reported for {}", p.display());
     o
 }
 
-/// The refused/failed cases: non-zero, and the item is still there.
-fn must_stay(p: &Path, o: &Out, case: &str) {
-    assert!(p.exists(), "PERMANENT DELETE in case {case}: {} is gone (code {})", p.display(), o.code);
-    assert_ne!(o.code, 0, "case {case}: exit 0 but the item is still there");
-    eprintln!("RESULT: GATE {case}: left in place, code {}", o.code);
+/// The refused/failed cases: non-zero, and the item is still there. Every case runs; failures are
+/// collected and the test fails at the end listing them.
+fn must_stay(p: &Path, o: &Out, case: &str, bad: &mut Vec<String>) {
+    if !p.exists() {
+        bad.push(format!("PERMANENT DELETE in case {case}: {} is gone (code {})", p.display(), o.code));
+        eprintln!("RESULT: GATE FAIL {case}: item gone, code {}", o.code);
+    } else if o.code == 0 || o.code == 4 {
+        bad.push(format!("case {case}: code {} but the item is still there", o.code));
+        eprintln!("RESULT: GATE FAIL {case}: code {}", o.code);
+    } else {
+        eprintln!("RESULT: GATE PASS {case}: left in place, code {}", o.code);
+    }
 }
 
 #[test]
 fn trash_cases() {
     empty_bin();
+    let mut bad: Vec<String> = Vec::new();
     let d = tmp("trash");
     let key = volume_key(&d);
 
     // 1. A normal file and a folder go to the bin.
     let f = item(&d, "hp-normal-ü.txt", 100);
     let o = trash(&f);
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(!f.exists());
-    assert!(in_bin(&d, "hp-normal-ü.txt"), "recycled file must be in the bin");
-    eprintln!("RESULT: GATE normal file: recycled");
+    if o.code == 0 && !f.exists() && in_bin(&d, "hp-normal-ü.txt") {
+        eprintln!("RESULT: GATE PASS normal file: recycled, in the bin");
+    } else {
+        bad.push(format!("normal file: code {} exists {}", o.code, f.exists()));
+    }
     let folder = d.join("hp-folder");
     std::fs::create_dir_all(folder.join("sub")).unwrap();
     std::fs::write(folder.join("sub").join("a.txt"), "a").unwrap();
     let o = trash(&folder);
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(!folder.exists());
-    assert!(in_bin(&d, "hp-folder"), "recycled folder must be in the bin");
-    eprintln!("RESULT: GATE folder: recycled");
+    if o.code == 0 && !folder.exists() && in_bin(&d, "hp-folder") {
+        eprintln!("RESULT: GATE PASS folder: recycled, in the bin");
+    } else {
+        bad.push(format!("folder: code {} exists {}", o.code, folder.exists()));
+    }
     empty_bin();
 
     // 2. Bin disabled for the volume.
     let f = item(&d, "hp-nuke.txt", 100);
     let o = with_dword(&key, "NukeOnDelete", 1, || trash(&f));
-    must_stay(&f, &o, "NukeOnDelete=1");
+    must_stay(&f, &o, "NukeOnDelete=1", &mut bad);
 
     // 3. Bin disabled by policy.
     let pol = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
     let f = item(&d, "hp-policy.txt", 100);
     let o = with_dword(pol, "NoRecycleFiles", 1, || trash(&f));
-    must_stay(&f, &o, "NoRecycleFiles=1");
+    must_stay(&f, &o, "NoRecycleFiles=1", &mut bad);
 
     // 4. A volume without a bin: the same file through \\localhost\<drive>$.
     let f = item(&d, "hp-unc.txt", 100);
@@ -134,16 +143,16 @@ fn trash_cases() {
     let unc = PathBuf::from(format!("\\\\localhost\\{}${}", &s[..1], &s[2..]));
     if unc.exists() {
         let o = trash(&unc);
-        must_stay(&f, &o, "\\\\localhost\\C$ share");
+        must_stay(&f, &o, "\\\\localhost\\C$ share", &mut bad);
     } else {
         eprintln!("RISK: {} not reachable (admin share off?): case not run", unc.display());
-        panic!("UNC case could not run");
+        bad.push("UNC case could not run".into());
     }
 
     // 5. Larger than the bin may hold (MaxCapacity in MB).
     let f = item(&d, "hp-big.bin", 8 * 1024 * 1024);
     let o = with_dword(&key, "MaxCapacity", 1, || trash(&f));
-    must_stay(&f, &o, "MaxCapacity=1MB, 8MB item");
+    must_stay(&f, &o, "MaxCapacity=1MB, 8MB item", &mut bad);
 
     // 6. A locked file (open without sharing).
     let f = item(&d, "hp-locked.txt", 100);
@@ -153,13 +162,18 @@ fn trash_cases() {
     };
     let o = trash(&f);
     drop(lock);
-    must_stay(&f, &o, "locked file");
+    must_stay(&f, &o, "locked file", &mut bad);
 
     // 7. Refused inputs.
     let o = run(&["trash", &enc("C:\\")], &[], 20);
-    assert_eq!(o.code, 1, "volume root must be refused");
+    if o.code != 1 {
+        bad.push(format!("volume root: code {}", o.code));
+    }
     let o = run(&["trash", &enc("relative\\x")], &[], 20);
-    assert_eq!(o.code, 1, "relative path must be refused");
-    eprintln!("RESULT: GATE all trash cases passed");
+    if o.code != 1 {
+        bad.push(format!("relative path: code {}", o.code));
+    }
     empty_bin();
+    eprintln!("RESULT: GATE {}", if bad.is_empty() { "all trash cases passed".to_string() } else { format!("FAILED: {bad:?}") });
+    assert!(bad.is_empty(), "{bad:#?}");
 }

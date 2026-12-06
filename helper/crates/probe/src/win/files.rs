@@ -3,6 +3,10 @@
 //! No foreign handle is ever touched, so a process blocked on a pipe cannot hang the helper.
 
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static OPEN_NS: AtomicU64 = AtomicU64::new(0);
+static QUERY_NS: AtomicU64 = AtomicU64::new(0);
 use std::path::{Path, PathBuf};
 use windows_sys::Wdk::Storage::FileSystem::{FileProcessIdsUsingFileInformation, NtQueryInformationFile};
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, NTSTATUS, STATUS_BUFFER_OVERFLOW, STATUS_INFO_LENGTH_MISMATCH};
@@ -29,6 +33,7 @@ fn wide(p: &Path) -> Vec<u16> {
 /// The pids holding `path` open (including this process while it asks).
 pub fn holders(path: &Path) -> Result<Held, String> {
     let w = wide(path);
+    let t = std::time::Instant::now();
     // SAFETY: `w` is NUL-terminated and outlives the call; no security attributes or template.
     let h = unsafe {
         CreateFileW(
@@ -41,9 +46,18 @@ pub fn holders(path: &Path) -> Result<Held, String> {
             std::ptr::null_mut(),
         )
     };
+    OPEN_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if h == INVALID_HANDLE_VALUE {
         return Ok(Held::Skip);
     }
+    let t = std::time::Instant::now();
+    struct Spent(std::time::Instant);
+    impl Drop for Spent {
+        fn drop(&mut self) {
+            QUERY_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+    let _spent = Spent(t);
     struct Close(windows_sys::Win32::Foundation::HANDLE);
     impl Drop for Close {
         fn drop(&mut self) {
@@ -79,6 +93,15 @@ pub fn holders(path: &Path) -> Result<Held, String> {
 
 /// `(pid, path)` for every candidate held by one of `pids`. Candidates are asked in parallel when many.
 pub fn open_by(pids: &[u32], candidates: Vec<(PathBuf, bool)>) -> Result<Vec<(u32, PathBuf)>, String> {
+    let t = std::time::Instant::now();
+    let n = candidates.len();
+    let r = open_by_inner(pids, candidates);
+    let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
+    hpcore::round::timing("class47", t, &format!("{n} files; CreateFileW {:.1}ms, query {:.1}ms (summed over threads)", ms(&OPEN_NS), ms(&QUERY_NS)));
+    r
+}
+
+fn open_by_inner(pids: &[u32], candidates: Vec<(PathBuf, bool)>) -> Result<Vec<(u32, PathBuf)>, String> {
     let ask = |part: &[(PathBuf, bool)]| -> Result<Vec<(u32, PathBuf)>, String> {
         let mut out = Vec::new();
         for (p, _) in part {

@@ -2,6 +2,7 @@
 //! names and started with the real CLIs' argument shapes. What it does comes from the environment, so
 //! the argv stays the CLI's:
 //!   FAKECLI_HOLD      `;`-separated files to hold open (appending, all sharing, as a log writer would)
+//!   FAKECLI_WRITE     set: append one line to each held file (Codex writes its rollout when it opens it)
 //!   FAKECLI_HOLD_DIR  `;`-separated folders to hold a handle on (FILE_FLAG_BACKUP_SEMANTICS on Windows)
 //!   FAKECLI_PIPE      set: one thread blocks forever reading a synchronous anonymous pipe
 //!   FAKECLI_ORPHAN    a file: start a copy of itself (same argv), write the copy's pid there, exit
@@ -43,7 +44,11 @@ fn main() {
     }
     let mut keep = Vec::new();
     for p in list("FAKECLI_HOLD") {
-        keep.push(OpenOptions::new().append(true).create(true).open(&p).unwrap_or_else(|e| panic!("hold {p}: {e}")));
+        let mut f = OpenOptions::new().append(true).create(true).open(&p).unwrap_or_else(|e| panic!("hold {p}: {e}"));
+        if std::env::var_os("FAKECLI_WRITE").is_some() {
+            std::io::Write::write_all(&mut f, b"{\"type\":\"fakecli_open\"}\n").expect("write held file");
+        }
+        keep.push(f);
     }
     for p in list("FAKECLI_HOLD_DIR") {
         keep.push(open_dir(&p).unwrap_or_else(|e| panic!("hold dir {p}: {e}")));

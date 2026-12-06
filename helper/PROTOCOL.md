@@ -52,7 +52,7 @@ script prints for a missing `/proc/<pid>/environ`.
 
 ## Lines (as `LINUX_SCRIPT`, with these Windows readings)
 
-- `P <pid> <ppid> <etime> <args>`: every process (Windows has no per-user `ps -u`; other users'
+- `P <pid> <ppid> <etime> <args>` (trailing blanks trimmed, as `ps`): every process (Windows has no per-user `ps -u`; other users'
   processes keep their exe name). `etime` `[[dd-]hh:]mm:ss` from the creation time; `00:00` when the
   process could not be opened. `ppid` is printed `0` when the parent pid names a process created
   after the child (pid reuse; Windows never re-parents) or the process itself.

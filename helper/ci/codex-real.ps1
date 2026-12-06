@@ -23,11 +23,12 @@ $env:BLACKHOLE_KEY = 'sk-not-a-key'
 $env:HC_TERMINAL_ID = 'real-codex'
 $work = Join-Path $h 'work'
 New-Item -ItemType Directory -Force $work | Out-Null
-$cmd = (Get-Command codex -ErrorAction SilentlyContinue).Source
+$cmd = (Get-Command codex.cmd -ErrorAction SilentlyContinue).Source
 Write-Output "RISK: codex launcher: $cmd"
 if (-not $cmd) { Write-Output 'RISK: codex not installable here; Codex rollout question stays open'; exit 0 }
 $p = Start-Process -FilePath $cmd -ArgumentList @('exec', '--skip-git-repo-check', 'say hi') -WorkingDirectory $work -PassThru -RedirectStandardOutput (Join-Path $h 'out.txt') -RedirectStandardError (Join-Path $h 'err.txt')
-Start-Sleep -Seconds 12
+if (-not $p) { Write-Output 'RISK: codex did not start; Codex rollout question stays open'; exit 0 }
+Start-Sleep -Seconds 15
 Write-Output '--- processes named like codex (pid, ppid, name, argv) ---'
 & $Probe procs | Select-String -Pattern 'codex' | ForEach-Object { $_.Line }
 Write-Output '--- rollout files ---'
@@ -38,7 +39,8 @@ $pids = (& $Probe procs | Select-String -Pattern 'codex' | ForEach-Object { 'X:'
 Write-Output '--- round X: every codex-named process (P lines of them, F/Q/W/!) ---'
 $r = & $Probe round @pids
 $r | Where-Object { $_ -match '^(F|Q|W|!)\t' -or ($_ -match '^P ' -and $_ -match 'codex') }
-if ($r -match '^F\t') { Write-Output 'RISK: Codex holds its rollout open while a turn is in flight: YES' } else { Write-Output 'RISK: Codex holds its rollout open while a turn is in flight: NOT SEEN' }
+if (-not (Get-ChildItem -Recurse -Path (Join-Path $cx 'sessions') -Filter 'rollout-*' -ErrorAction SilentlyContinue)) { Write-Output 'RISK: codex wrote no rollout here (turn never started); question stays open' }
+elseif ($r -match '^F\t') { Write-Output 'RISK: Codex holds its rollout open while a turn is in flight: YES' } else { Write-Output 'RISK: Codex holds its rollout open while a turn is in flight: NOT SEEN' }
 Write-Output '--- codex stderr (last lines) ---'
 Get-Content (Join-Path $h 'err.txt') -ErrorAction SilentlyContinue | Select-Object -Last 8
 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue

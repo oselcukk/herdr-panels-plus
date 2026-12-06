@@ -119,7 +119,7 @@ jobs:
         id: js
         continue-on-error: true
         working-directory: .
-        run: node --test tests
+        run: node --test "tests/**/*.test.mjs"
       - name: Release binaries (Delete on and off) and gate
         run: |
           New-Item -ItemType Directory -Force dist/on, dist/off | Out-Null
