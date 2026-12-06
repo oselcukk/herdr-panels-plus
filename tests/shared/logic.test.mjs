@@ -1,0 +1,119 @@
+// node --test tests/ : pure path and platform rules shared by files-plus and changes-plus.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import * as L from "../../mods/files-plus/logic.js";
+
+const repo = fileURLToPath(new URL("../../", import.meta.url));
+
+test("logic.js and project.js are byte-identical in both mods", () => {
+  for (const f of ["logic.js", "project.js"]) {
+    assert.ok(readFileSync(`${repo}mods/files-plus/${f}`).equals(readFileSync(`${repo}mods/changes-plus/${f}`)), f);
+  }
+});
+
+test("hostKind: WSL counts as Linux-like, native Windows apart", () => {
+  assert.equal(L.hostKind("macos"), "macos");
+  assert.equal(L.hostKind("linux"), "linux");
+  assert.equal(L.hostKind("linux", "Ubuntu"), "linux"); // wsl is a Windows-only field
+  assert.equal(L.hostKind("windows", "Ubuntu"), "wsl");
+  assert.equal(L.hostKind("windows", undefined), "windows");
+  assert.equal(L.hostKind("windows", ""), "windows");
+  assert.equal(L.hostKind(undefined), null);
+});
+
+test("winPath: drives and UNC only; /mnt/c and // are POSIX", () => {
+  for (const p of ["C:\\Users\\x", "c:/Users/x", "D:", "C:\\", "\\\\srv\\share\\x"]) assert.ok(L.winPath(p), p);
+  for (const p of ["/mnt/c/Users/x", "/", "//srv/share", "relative\\x", "C", "", null]) assert.ok(!L.winPath(p), String(p));
+});
+
+test("POSIX paths behave as before (macOS unchanged)", () => {
+  assert.equal(L.parentOf("/a/b/c.txt"), "/a/b");
+  assert.equal(L.parentOf("/a"), "/");
+  assert.equal(L.baseOf("/a/b/c.txt"), "c.txt");
+  assert.equal(L.baseOf("/a/b/"), "b");
+  assert.equal(L.joinPath("/a/b", "n"), "/a/b/n");
+  assert.equal(L.joinPath("/", "n"), "/n");
+  assert.equal(L.under("/repo", "src/a.js"), "/repo/src/a.js");
+  assert.equal(L.under("/", "etc"), "/etc");
+  assert.equal(L.relPath("/repo", "/repo/src/a.js"), "src/a.js");
+  assert.equal(L.relPath("/repo", "/repo"), ".");
+  assert.equal(L.relPath("/repo", "/repository/x"), null);
+  assert.equal(L.relPath("/", "/etc/x"), "etc/x");
+  assert.equal(L.pathKey("/a/b/"), "/a/b/"); // identity on POSIX
+  assert.ok(L.isAbsPath("/x") && !L.isAbsPath("x"));
+  assert.ok(L.isRootPath("/") && !L.isRootPath("/a"));
+});
+
+test("WSL /mnt/c paths are plain Linux paths", () => {
+  assert.equal(L.parentOf("/mnt/c/Users/me/a b.txt"), "/mnt/c/Users/me");
+  assert.equal(L.joinPath("/mnt/c/Users", "me"), "/mnt/c/Users/me");
+  assert.equal(L.relPath("/mnt/c/repo", "/mnt/c/repo/x/y"), "x/y");
+});
+
+test("Windows drive paths with \\ and /", () => {
+  assert.equal(L.parentOf("C:\\Users\\x\\a.txt"), "C:\\Users\\x");
+  assert.equal(L.parentOf("C:\\Users"), "C:\\");
+  assert.equal(L.parentOf("C:\\"), "C:\\");
+  assert.equal(L.parentOf("C:/Users/x"), "C:/Users");
+  assert.equal(L.parentOf("C:/Users"), "C:/");
+  assert.equal(L.baseOf("C:\\Users\\x\\a.txt"), "a.txt");
+  assert.equal(L.baseOf("C:/Users/x/"), "x");
+  assert.equal(L.joinPath("C:\\Users\\x", "n"), "C:\\Users\\x\\n");
+  assert.equal(L.joinPath("C:\\", "n"), "C:\\n");
+  assert.equal(L.joinPath("C:/Users", "n"), "C:/Users/n");
+  // A panel's folder keys are "/"-separated; the full path takes the root's separator.
+  assert.equal(L.under("C:\\repo", "src/a.js"), "C:\\repo\\src\\a.js");
+  assert.equal(L.under("C:/repo", "src/a.js"), "C:/repo/src/a.js");
+  assert.equal(L.under("C:\\", "a"), "C:\\a");
+  assert.ok(L.isAbsPath("C:\\x") && L.isRootPath("C:\\") && L.isRootPath("C:") && !L.isRootPath("C:\\x"));
+});
+
+test("Windows: Git's C:/ root and the shell's C:\\ cwd are the same place", () => {
+  assert.equal(L.pathKey("c:\\Repo\\src\\"), "C:/Repo/src");
+  assert.equal(L.pathKey(L.under("C:/Repo", "src/a.js")), L.pathKey(L.under("C:\\Repo", "src/a.js")));
+  assert.equal(L.relPath("C:\\Repo", "C:/Repo/src/a.js"), "src/a.js");
+  assert.equal(L.relPath("c:\\Repo", "C:\\Repo"), ".");
+  assert.equal(L.relPath("C:\\Repo", "C:\\Repository\\x"), null);
+  assert.equal(L.relPath("C:\\", "C:\\x\\y"), "x/y");
+});
+
+test("UNC paths", () => {
+  assert.equal(L.parentOf("\\\\srv\\share\\dir\\f.txt"), "\\\\srv\\share\\dir");
+  assert.equal(L.parentOf("\\\\srv\\share\\dir"), "\\\\srv\\share");
+  assert.equal(L.parentOf("\\\\srv\\share"), "\\\\srv\\share");
+  assert.ok(L.isRootPath("\\\\srv\\share") && L.isRootPath("\\\\srv\\share\\"));
+  assert.equal(L.joinPath("\\\\srv\\share", "n"), "\\\\srv\\share\\n");
+  assert.equal(L.relPath("\\\\srv\\share\\repo", "\\\\srv\\share\\repo\\a\\b"), "a/b");
+});
+
+test("codex processes and open rollouts: lsof (macOS) and /proc readlink (Linux)", () => {
+  const ps = "  101 /usr/local/bin/codex --yolo\n  102 /Applications/Codex.app/Contents/Resources/codex app\n 103 codex\n 104 /usr/bin/node codex.js\n";
+  assert.deepEqual(L.codexPids(ps), ["101", "103"]);
+  const id = "0199aaaa-bbbb-cccc-dddd-eeeeffff0000";
+  const lsof = `p101\nn/Users/me/.codex/sessions/2026/12/06/rollout-2026-12-06T01-02-03-${id}.jsonl\nn/dev/null\n`;
+  assert.deepEqual([...L.rolloutIds(lsof, true)], [id]);
+  const proc = `/home/me/.codex/sessions/2026/12/06/rollout-2026-12-06T01-02-03-${id}.jsonl\n/dev/pts/1\nsocket:[123]\n`;
+  assert.deepEqual([...L.rolloutIds(proc, false)], [id]);
+  assert.equal(L.rolloutIds(proc, true).size, 0); // the formats are not mixed up
+});
+
+test("project rules are unchanged on POSIX", () => {
+  assert.deepEqual(L.addDirs(["claude", "--add-dir", "../x", "~/y", "--add-dir=/z"], "/w/v", "/home/me"), ["/w/x", "/home/me/y", "/z"]);
+  assert.deepEqual(L.background(["/home/me", "/", "/w/v/", "/w/v"], "/home/me"), ["/w/v"]);
+  assert.deepEqual(L.chosen("/w", null, null), { cwd: "/w", tab: "open", two: false });
+});
+
+test("relPath: Windows paths compare without case and keep the path's spelling; POSIX stays exact", () => {
+  assert.equal(L.relPath("C:/Repo", "c:/repo/src/a.js"), "src/a.js");
+  assert.equal(L.relPath("C:\\Repo", "c:\\REPO\\Src\\A.js"), "Src/A.js");
+  assert.equal(L.relPath("c:\\repo\\", "C:\\Repo"), ".");
+  assert.equal(L.relPath("C:\\REPO", "c:\\repository\\x"), null);
+  assert.equal(L.relPath("C:\\", "c:\\Users\\X"), "Users/X");
+  assert.equal(L.relPath("D:\\Repo", "C:\\Repo\\x"), null);
+  assert.equal(L.relPath("\\\\Srv\\Share", "\\\\srv\\SHARE\\Dir\\f"), "Dir/f");
+  assert.equal(L.relPath("C:\\Repo", "/c/repo/x"), null);
+  assert.equal(L.relPath("/Repo", "/repo/src"), null);
+  assert.equal(L.relPath("/repo", "/Repo"), null);
+});

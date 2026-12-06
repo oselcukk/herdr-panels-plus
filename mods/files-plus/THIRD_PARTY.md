@@ -1,6 +1,6 @@
 # Third-party code
 
-`actions.js` adapts parts of the files-plus mod in
+`actions.js` and `fsops.js` adapt parts of the files-plus mod in
 [linziyanleo/herdr-mods](https://github.com/linziyanleo/herdr-mods)
 (`files-plus/mods/files-plus/actions.js`): typing a file reference into a terminal by pasting
 through the clipboard, the name and exists checks, and the no-clobber create and rename commands.

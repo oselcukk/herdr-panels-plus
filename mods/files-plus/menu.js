@@ -8,28 +8,20 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, closeOverlay, openOverlay, theme } from "herdr";
 import {
-  basename, relative, thisMac, sameMachine, destination,
+  basename, relative, sameMachine, destination, placeOf,
   sendToAgent, createEntry, renameEntry, trashEntry, reveal,
 } from "./actions.js";
+import { buildMenu } from "./fsops.js";
 
-// target: {path (absolute), kind: "file" | "dir" | "root", root (the shown folder), on, term}
-export function menuItems(target) {
-  const root = target.kind === "root", mac = thisMac(target.on);
-  return [
-    { id: "send", label: "Send to agent", enabled: sameMachine(target) },
-    { id: "copy-path", label: "Copy path", group: true },
-    ...(root ? [] : [{ id: "copy-relative", label: "Copy relative path" }]),
-    ...(mac ? [{ id: "reveal", label: "Reveal in Finder" }] : []),
-    { id: "new-file", label: "New file…", group: true },
-    { id: "new-folder", label: "New folder…" },
-    ...(root ? [] : [{ id: "rename", label: "Rename…" }]),
-    ...(root || !mac ? [] : [{ id: "trash", label: "Delete…", group: true, danger: true }]),
-  ].map((it) => ({ enabled: true, ...it }));
-}
+// target: {path (absolute), kind: "file" | "dir" | "root", root (the shown folder), on, term, place}.
+// `place` (what this platform offers: Reveal's label, the trash) is fixed when the menu opens, so the
+// rows cannot move under the pointer.
+export const menuItems = (target) => buildMenu(target, target.place ?? placeOf(target), sameMachine(target));
 
 const ROW = 30, RULE = 9, PAD = 10, ERR = 26;
 const menuHeight = (items, error) => items.length * ROW + items.filter((i, n) => i.group && n > 0).length * RULE + PAD + (error ? ERR : 0);
 export function openMenu(target, error) {
+  if (!target.place) target = { ...target, place: placeOf(target) };
   const items = menuItems(target);
   return openOverlay({ mod: "files-plus", kind: "popup", width: 220, height: menuHeight(items, error), props: { role: "menu", target, error: error ?? null } });
 }
@@ -137,7 +129,8 @@ function renderDialog(view) {
     .when(active, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)))
     .on_click((_e, cx) => { cx.stop_propagation(); if (active) fn(cx); }).child(text);
   const where = action === "rename" || danger ? target.path : `In ${destination(target)}`;
-  const go = danger ? "Move to Trash" : action === "rename" ? "Rename" : "Create";
+  const bin = target.place?.trash ?? placeOf(target).trash ?? { go: "Move to Trash", bin: "the Trash" };
+  const go = danger ? bin.go : action === "rename" ? "Rename" : "Create";
   const close = () => { if (!view.busy) closeOverlay(props().overlay); };
   return v_flex().id("files-dialog").track_focus(view.handle).size_full().min_h(0).p(18).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
     .on_key_down((e, cx) => {
@@ -148,7 +141,7 @@ function renderDialog(view) {
       .child(div().text_size(11).text_color(t.dim).child("Esc")))
     .child(div().id("fd-where").text_size(11.5).text_color(t.dim).truncate().tooltip(where).child(where))
     .when(danger, (el) => el.child(div().text_color(t.muted)
-      .child(`Move “${basename(target.path)}” to the Trash?${target.kind === "dir" ? " Everything in this folder goes with it." : ""}`)))
+      .child(`Move “${basename(target.path)}” to ${bin.bin}?${target.kind === "dir" ? " Everything in this folder goes with it." : ""}`)))
     .when(Boolean(view.input), (el) => el.child(Input.new(view.input).h(36).px(10).rounded(9).border_1().border_color(t.accent).bg(t.background).text_size(12.8).text_color(t.foreground)))
     .when(Boolean(view.error), (el) => el.child(div().text_size(12).text_color(t.ansi1).child(view.error)))
     .child(div().flex_1())

@@ -64,3 +64,80 @@ export function chosen(open, proj, pick) {
   const tab = pick && pick.project === proj && pick.tab === "open" ? "open" : "project";
   return { cwd: tab === "open" ? open : proj, tab, two: true };
 }
+
+// ---- Where commands run, and paths on every platform ----
+
+// What a local command runs on: "macos", "linux", "wsl" (Windows with a WSL distro picked for This computer:
+// exec, files and watches are the distro's, with Linux paths) or "windows" (no sh, no POSIX tools).
+export function hostKind(platform, wsl) {
+  if (platform === "windows") return wsl ? "wsl" : "windows";
+  return platform === "linux" || platform === "macos" ? platform : null;
+}
+
+// A Windows path: a drive (C:\, C:/, C:) or UNC (\\server\share). "/mnt/c/..." (WSL) is a Linux path.
+export const winPath = (p) => typeof p === "string" && (/^[A-Za-z]:([\\/]|$)/.test(p) || /^\\\\[^\\/]/.test(p));
+// The separator a Windows path already uses (Git prints C:/x, the shell C:\x); POSIX: "/".
+const sepIn = (p) => (!winPath(p) ? "/" : /\\/.test(p) || !p.includes("/") ? "\\" : "/");
+export const isAbsPath = (p) => typeof p === "string" && (p.startsWith("/") || winPath(p));
+// A filesystem root: "/", "C:\", "C:", "\\server\share".
+export const isRootPath = (p) => p === "/" || /^[A-Za-z]:[\\/]?$/.test(p ?? "") || /^\\\\[^\\/]+[\\/][^\\/]+[\\/]?$/.test(p ?? "");
+// The same place spelled one way, for comparing: Windows paths get "/" and an upper-case drive letter.
+export function pathKey(p) {
+  if (!winPath(p)) return p;
+  const k = p.replace(/\\/g, "/").replace(/^[a-z]:/, (d) => d.toUpperCase());
+  return /^[A-Z]:\/$/.test(k) || k === "//" ? k : k.replace(/\/+$/, "");
+}
+// `rel` ("/"-separated, as Git and the panels' folder keys use) under `root`, in root's own separator.
+export function under(root, rel) {
+  if (!rel) return root;
+  if (!winPath(root)) return `${root.endsWith("/") ? root : root + "/"}${rel}`;
+  const s = sepIn(root);
+  return (/[\\/]$/.test(root) ? root : root + s) + rel.replace(/[\\/]/g, s);
+}
+// `path` relative to `dir`, "/"-separated ("." for dir itself), or null when it is outside. Windows paths
+// compare without case (drive letter and every component), the result keeps path's own spelling; POSIX
+// paths compare exactly.
+export function relPath(dir, path) {
+  if (!dir || !path) return null;
+  const d = pathKey(dir), p = pathKey(path);
+  if (p === d) return ".";
+  if (winPath(dir) && winPath(path)) {
+    const ds = d.split("/"), ps = p.split("/");
+    if (ds.at(-1) === "") ds.pop();
+    if (ps.length < ds.length) return null;
+    for (let i = 0; i < ds.length; i++) if (ds[i].toLowerCase() !== ps[i].toLowerCase()) return null;
+    return ps.length === ds.length ? "." : ps.slice(ds.length).join("/");
+  }
+  const pre = d.endsWith("/") ? d : d + "/";
+  return p.startsWith(pre) ? p.slice(pre.length) : null;
+}
+export function baseOf(p) {
+  const s = String(p ?? "");
+  return (winPath(s) ? s.split(/[\\/]/) : s.split("/")).filter(Boolean).pop() ?? s;
+}
+// The folder holding `p` (a root holds itself).
+export function parentOf(p) {
+  if (!winPath(p)) return p.slice(0, p.lastIndexOf("/")) || "/";
+  if (isRootPath(p)) return p;
+  const t = p.replace(/[\\/]+$/, ""), up = t.slice(0, Math.max(t.lastIndexOf("\\"), t.lastIndexOf("/")));
+  return /^[A-Za-z]:$/.test(up) ? up + sepIn(p) : up;
+}
+export const joinPath = (dir, name) => (dir.endsWith("/") || (winPath(dir) && dir.endsWith("\\")) ? dir + name : dir + sepIn(dir) + name);
+
+// Codex CLI processes in `ps -o pid=,args=` output (not the macOS app's bundled one).
+export function codexPids(psOut) {
+  const pids = [];
+  for (const l of String(psOut ?? "").split("\n")) {
+    const m = /^\s*(\d+)\s+(\S+)(.*)$/.exec(l);
+    if (m && /(^|\/)codex$/.test(m[2]) && !/^\/Applications\//.test(m[2])) pids.push(m[1]);
+  }
+  return pids;
+}
+// Thread ids of open rollout files: lsof -Fn lines ("n<path>", macOS) or plain paths (Linux /proc fds).
+export function rolloutIds(text, lsof) {
+  const re = lsof ? /^n.*\/rollout-[^/]*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/
+    : /^\/.*\/rollout-[^/]*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/;
+  const out = new Set();
+  for (const l of String(text ?? "").split("\n")) { const m = re.exec(l); if (m) out.add(m[1]); }
+  return out;
+}

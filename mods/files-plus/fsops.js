@@ -1,0 +1,122 @@
+// files-plus: what the right-click menu offers and the commands it runs, per platform. Pure (no host
+// calls), so node can import it for tests; actions.js runs these through exec.
+//
+// Every path and name reaches a command as data, never as code: sh gets them as "$1"/"$2" (positional
+// arguments), PowerShell as single-quoted literals (psQuote), dbus-send as a percent-encoded file:// URI.
+import { winPath, relPath } from "./logic.js";
+
+// ---- sh (macOS, Linux, WSL, other machines) ----
+// The shell lines for exists / new file / rename are adapted from linziyanleo/herdr-mods (MIT; see THIRD_PARTY.md).
+export const EXISTS_SH = '[ -e "$1" ] || [ -L "$1" ]';
+// `set -C` refuses to clobber an existing file.
+export const CREATE_FILE_SH = 'set -C; : > "$1"';
+// mv -n never replaces an existing item; the check after it catches a refused move.
+export const RENAME_SH = 'mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; } || { echo "Could not rename (an item with that name may exist)" >&2; exit 1; }';
+// macOS: the system's trash command (macOS 15+), else Finder; both keep "Put Back".
+export const MAC_TRASH_SH = 'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$1"; else osascript -e "on run argv" -e "tell application \\"Finder\\" to delete (POSIX file (item 1 of argv) as alias)" -e "end run" "$1" >/dev/null; fi';
+// Linux / WSL: the freedesktop Trash through gio (GLib) or trash-put (trash-cli); never rm. The path is
+// absolute (it starts with "/"), so neither reads it as an option or a URI.
+export const LINUX_TRASH_SH = 'if command -v gio >/dev/null 2>&1; then gio trash "$1"; elif command -v trash-put >/dev/null 2>&1; then trash-put "$1"; else echo "No trash command (gio or trash-put) is installed" >&2; exit 1; fi';
+// Linux fallback reveal: open the folder holding the item, in the background (xdg-open may wait for the app).
+export const XDG_OPEN_SH = 'command -v xdg-open >/dev/null 2>&1 || { echo "xdg-open is not installed" >&2; exit 127; }; nohup xdg-open "$1" >/dev/null 2>&1 & exit 0';
+// Which of the named programs this machine has, one per line.
+export const PROBE_SH = 'for t in "$@"; do command -v "$t" >/dev/null 2>&1 && printf "%s\\n" "$t"; done; exit 0';
+export const TOOLS = ["gio", "trash-put", "dbus-send", "xdg-open", "wslpath", "powershell.exe"];
+
+// ---- PowerShell (native Windows; WSL reveal through powershell.exe) ----
+// A single-quoted literal. PowerShell takes the curly single quotes as quotes too, so each is doubled like '
+// (Herdr's shipped files mod does the same); nothing else is special inside single quotes ($, `, ;, ").
+export const psQuote = (s) => `'${String(s).replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
+const PS_PRE = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ErrorActionPreference = 'Stop'; ";
+export const psArgs = (script) => ["-NoProfile", "-Command", PS_PRE + script];
+export const WIN = {
+  exists: (p) => `$p = ${psQuote(p)}; if (Test-Path -LiteralPath $p) { exit 0 }; if (Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue) { exit 0 }; exit 1`,
+  // CreateNew fails when the name is taken: never replaces a file.
+  createFile: (p) => `$p = ${psQuote(p)}; [System.IO.File]::Open($p, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write).Dispose()`,
+  mkdir: (p) => `$p = ${psQuote(p)}; if (Test-Path -LiteralPath $p) { throw 'An item with that name already exists' }; [void][System.IO.Directory]::CreateDirectory($p)`,
+  // Rename-Item fails when the new name is taken.
+  rename: (p, name) => `$p = ${psQuote(p)}; Rename-Item -LiteralPath $p -NewName ${psQuote(name)}; if (Test-Path -LiteralPath $p) { throw 'Could not rename (an item with that name may exist)' }`,
+  // explorer.exe wants /select,"<path>" as its raw command line; Start-Process passes this string as is.
+  reveal: (p) => `$p = ${psQuote(p)}; Start-Process -FilePath explorer.exe -ArgumentList ('/select,' + [char]34 + $p + [char]34)`,
+};
+
+// ---- Linux reveal through the file manager's D-Bus interface ----
+// Every byte outside [A-Za-z0-9-_.!~*'()/] is percent-encoded, so the URI has no comma for dbus-send's
+// array:string: to split at.
+export const fileUri = (p) => "file://" + String(p).split("/").map(encodeURIComponent).join("/");
+export const showItemsArgs = (p) => ["--session", "--print-reply", "--reply-timeout=5000", "--dest=org.freedesktop.FileManager1",
+  "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", `array:string:${fileUri(p)}`, "string:"];
+
+// ---- What this place offers ----
+// `kind`: logic.js hostKind for this computer, or null for another machine; `tools`: PROBE_SH's answer
+// (Linux/WSL). `ops`: which commands create/rename/check ("posix": sh; "windows": PowerShell).
+// `reveal`: the menu label or null; `trash`: { go, bin } or null (Delete is hidden).
+const TRASH = { go: "Move to Trash", bin: "the Trash" };
+export function place(kind, tools) {
+  const has = (t) => Array.isArray(tools) && tools.includes(t);
+  const linuxTrash = has("gio") || has("trash-put") ? TRASH : null;
+  switch (kind) {
+    case "macos": return { kind, ops: "posix", reveal: "Reveal in Finder", trash: TRASH };
+    case "linux": return { kind, ops: "posix", reveal: has("dbus-send") || has("xdg-open") ? "Show in File Manager" : null, trash: linuxTrash };
+    case "wsl": return { kind, ops: "posix", reveal: has("wslpath") && has("powershell.exe") ? "Reveal in Explorer" : null, trash: linuxTrash };
+    // No Delete on native Windows: every Recycle Bin call reachable from PowerShell (SHFileOperation through
+    // Microsoft.VisualBasic's FileSystem) deletes for good when the bin is off or too small, either after a
+    // question (AllDialogs) or silently (OnlyErrorDialogs adds FOF_NOCONFIRMATION, "Yes to All"). Delete must
+    // never be permanent, and nothing here can make Windows refuse instead, so the menu offers none.
+    case "windows": return { kind, ops: "windows", reveal: "Reveal in Explorer", trash: null };
+    default: return { kind: null, ops: "posix", reveal: null, trash: null };
+  }
+}
+
+// target: {path (absolute), kind: "file" | "dir" | "root", root (the shown folder), on, term}
+export function buildMenu(target, pl, same) {
+  const root = target.kind === "root";
+  return [
+    { id: "send", label: "Send to agent", enabled: Boolean(same) },
+    { id: "copy-path", label: "Copy path", group: true },
+    ...(root ? [] : [{ id: "copy-relative", label: "Copy relative path" }]),
+    ...(pl?.reveal ? [{ id: "reveal", label: pl.reveal }] : []),
+    { id: "new-file", label: "New file…", group: true },
+    { id: "new-folder", label: "New folder…" },
+    ...(root ? [] : [{ id: "rename", label: "Rename…" }]),
+    ...(root || !pl?.trash ? [] : [{ id: "trash", label: "Delete…", group: true, danger: true }]),
+  ].map((it) => ({ enabled: true, ...it }));
+}
+
+// A name for New file / New folder / Rename. Windows also refuses its reserved characters and names, and a
+// trailing dot or space (Windows would drop it).
+export function validateName(name, windows) {
+  if (!name.trim() || name === "." || name === ".." || /[/\\\x00-\x1f\x7f]/.test(name)) throw new Error("Enter a name without slashes or control characters");
+  if (windows && (/[<>:"|?*]/.test(name) || /[. ]$/.test(name) || /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i.test(name)))
+    throw new Error("Windows does not allow this name (< > : \" | ? *, a trailing dot or space, or a device name)");
+  return name;
+}
+
+// `wslpath -w` output -> the Windows path: only the line terminator goes (a name may end in a space).
+export function wslPathOut(stdout) {
+  const w = String(stdout ?? "").replace(/\r?\n$/, "");
+  if (!w) throw new Error("wslpath gave no Windows path");
+  return w;
+}
+
+// `path` relative to `dir` in dir's own separators ("." for dir itself), or null when it is outside.
+export function relativeNative(dir, path) {
+  const r = relPath(dir, path);
+  return r && winPath(dir) ? r.replace(/\//g, "\\") : r;
+}
+
+// What goes into the input line. Claude Code: "@<path> " (quoted when it has spaces or quotes; Windows paths
+// with "/"); other programs: the plain path, quoted only when needed (sh quoting; on Windows PowerShell's,
+// Herdr's default shell there). Relative to the terminal's folder when the item is inside it.
+export function referenceText(path, cwd, program) {
+  if (/[\x00-\x1f\x7f]/.test(path)) throw new Error("Paths with control characters cannot be sent");
+  const rel = cwd ? relativeNative(cwd, path) : null;
+  let p = rel && rel !== "." ? rel : path;
+  const win = winPath(path);
+  if (program === "claude") {
+    if (win) p = p.replace(/\\/g, "/");
+    return `@${/[\s'"\\]/.test(p) ? JSON.stringify(p) : p} `;
+  }
+  if (win) return `${/[^\w.\\/:-]/.test(p) || p.startsWith("-") ? psQuote(p) : p} `;
+  return `${/[^\w@%+=:,./-]/.test(p) ? `'${p.replace(/'/g, "'\\''")}'` : p} `;
+}

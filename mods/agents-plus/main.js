@@ -3,10 +3,14 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, hc, home, readTextFile, watchFolder, checking, knownAgents, machines } from "herdr";
+import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout, exec, hc, home, readTextFile, watchFolder, checking, knownAgents, machines, settings } from "herdr";
+// What differs between macOS, Linux/WSL and native Windows, and the parsers they share.
+import { hostMode, FEATURES, slugOf, configDir, watchHits, parseSubs, applyNotes, applyNoteEvents, notesSig, lastAssistantModel, etimeMs, parseRound, LINUX_SCRIPT,
+  psArgv, WIN_SUBS, WIN_NOTES, WIN_TAIL, WIN_SESSIONS, WIN_ENV, WIN_ALIVE, parseSessionPids, parseAlive } from "./platform.js";
 
 // ---- agents-plus: Claude Code sub-agents (Agent tool) as virtual rows, and models ----
-// Read-only: everything below only reads ~/.claude, ~/.codex and ~/.gemini.
+// Read-only: everything below only reads ~/.claude, ~/.codex and ~/.gemini. macOS reads them here; Linux and
+// WSL through LINUX_SCRIPT (honours CLAUDE_CONFIG_DIR/CODEX_HOME); native Windows through PowerShell (platform.js).
 const CLAUDE = `${home()}/.claude`;
 const CODEX = `${home()}/.codex`;
 const AGY = `${home()}/.gemini/antigravity-cli`;
@@ -41,11 +45,6 @@ const kindOf = (k) => {
   return k.program?.agent ? "agent" : null;
 };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-// ps etime: [[dd-]hh:]mm:ss -> ms
-function etimeMs(s) {
-  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(s ?? "");
-  return m ? ((+(m[1] ?? 0) * 24 + +(m[2] ?? 0)) * 3600 + +m[3] * 60 + +m[4]) * 1000 : 0;
-}
 // Flags that take a value, so the next word isn't the prompt.
 const VALUE_FLAGS = new Set(["-m", "--model", "-c", "--config", "-s", "--sandbox", "-C", "--cd", "--profile", "-i", "--image", "-o", "--output-last-message",
   "--color", "--output-schema", "--add-dir", "--enable", "--disable", "-a", "--ask-for-approval", "--effort", "--mode", "--project", "--conversation", "-r", "--resume",
@@ -152,7 +151,6 @@ function laneOf(argv) {
     long: mode === "C" || (mode !== "B" && !o),
   };
 }
-const slugOf = (cwd) => cwd.replace(/[^A-Za-z0-9]/g, "-");
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
 // "sonnet" -> "Sonnet", "claude-opus-5-5" -> "Opus 5.5", "gpt-6.2-astra" -> "GPT-6.2 Astra".
 function prettyModel(m) {
@@ -185,9 +183,10 @@ function argvModel(argv) {
   }
   return null;
 }
-async function readSession(pid) {
+// `dir`: Claude Code's folder here (CLAUDE, or CLAUDE_CONFIG_DIR on native Windows).
+async function readSession(dir, pid) {
   if (!pid) return null;
-  const text = await readTextFile(`${CLAUDE}/sessions/${pid}.json`).catch(() => null);
+  const text = await readTextFile(`${dir}/sessions/${pid}.json`).catch(() => null);
   if (!text) return null;
   try { const j = JSON.parse(text); return j?.sessionId && j?.cwd ? j : null; } catch { return null; }
 }
@@ -202,75 +201,11 @@ const CODEX_STATE_SCRIPT = 'for f; do printf "%s\\t%s\\t%s\\n" "$f" "$(stat -f %
 // Per Antigravity conversation, and its sub-agents' in turn: its transcript times, its sub-agent records.
 const AGY_SCRIPT = 'cd "$1" 2>/dev/null || exit 0; shift; q="$*"; seen=" "; while [ -n "$q" ]; do set -- $q; c=$1; shift; q="$*"; case "$seen" in *" $c "*) continue;; esac; seen="$seen$c "; g="$c/.system_generated"; printf "M\\t%s\\t%s\\n" "$c" "$(stat -f "%B %m" "$g/logs/transcript.jsonl" 2>/dev/null)"; for s in "$g"/subagents/*.json; do [ -e "$s" ] || continue; printf "S\\t%s\\t%s\\n" "$c" "$(tr -d "\\n" < "$s")"; q="$q $(basename "$s" .json)"; done; done; exit 0';
 
-// Another machine (`hc machine ls`): everything a poll needs in one ssh round, as tagged lines. The
-// arguments say what to read: C:<slug>:<sid>:<bytes read> per Claude session, X:<pid> Codex processes,
-// G:<pid> Antigravity processes, E:<pid> orphaned CLIs (their HC_TERMINAL_ID), T:<conv>:<mtime> the
-// Antigravity transcripts already parsed. Linux: GNU stat, /proc instead of lsof and ps -E.
+// Another machine (`hc machine ls`): everything a poll needs in one ssh round of LINUX_SCRIPT (platform.js),
+// the same round this machine runs locally on Linux and on Windows with WSL.
 const REMOTE_POLL_MS = 6000;
 // The remote round's own exec timeout, under POLL_MAX_MS so a slow ssh normally ends there first.
 const REMOTE_EXEC_MS = 15000;
-const REMOTE_SCRIPT = String.raw`C=$HOME/.claude; X=$HOME/.codex; A=$HOME/.gemini/antigravity-cli
-ps -u "$(id -u)" -ww -o pid=,ppid=,etime=,args= 2>/dev/null | sed 's/^/P /'
-for f in "$C"/sessions/*.json; do [ -e "$f" ] || continue; p=$(basename "$f" .json); [ -d "/proc/$p" ] && printf 'C\t%s\t%s\n' "$p" "$(tr -d '\n' < "$f")"; done
-printf 'K\tcodex\t%s\n' "$(grep -m1 -E '^[[:space:]]*model[[:space:]]*=' "$X/config.toml" 2>/dev/null)"
-printf 'K\tagy\t%s\n' "$(tr -d '\n' < "$A/settings.json" 2>/dev/null)"
-xp=; gp=; known=' '
-cl() {
-  d="$C/projects/$1/$2"; f="$d.jsonl"; off=$3
-  for m in "$d"/subagents/agent-*.meta.json; do [ -e "$m" ] || continue; id=$(basename "$m" .meta.json); printf 'A\t%s\t%s\t%s\t%s\n' "$2" "$id" "$(stat -c '%W %Y' "$d/subagents/$id.jsonl" 2>/dev/null)" "$(tr -d '\n' < "$m")"; done
-  printf 'Z\t%s\n' "$2"
-  s=$(stat -c %s "$f" 2>/dev/null) || return 0
-  if [ "$s" -lt "$off" ]; then off=0; printf 'R\t%s\n' "$2"; fi
-  tail -c +$((off+1)) "$f" | S=$2 perl -ne 'BEGIN{$n=0} last unless /\n$/; $n+=length; my ($ts)=/"timestamp":"([^"]+)"/; while(/task-id>([A-Za-z0-9_-]+)<\/task-id>.{0,900}?<status>([a-z_]+)<\/status>/g){print "N\t$ENV{S}\t$1\t$2\t$ts\n"} END{print "O\t$ENV{S}\t$n\n"}'
-  mo() { tail -c "$1" "$f" 2>/dev/null | perl -ne 'print "$1\n" if /"type":"assistant"/ && /"model":"([^"]+)"/ && $1 ne "<synthetic>"' | tail -1; }
-  m=$(mo 262144); [ -n "$m" ] || m=$(mo 4194304)
-  printf 'M\t%s\t%s\n' "$2" "$m"
-}
-one() { unset IFS; set +f; t=$1; shift; case $t in
-  C) cl "$@";; X) xp="$xp $1";; G) gp="$gp $1";; T) known="$known$1:$2 ";;
-  E) printf 'E\t%s\t%s\n' "$1" "$(tr '\0' '\n' 2>/dev/null < "/proc/$1/environ" | sed -n 's/^HC_TERMINAL_ID=//p' | tail -1)";;
-esac; }
-for a; do IFS=:; set -f; one $a; done
-unset IFS; set +f
-if [ -n "$xp" ]; then
-  ids=$(for p in $xp; do for l in /proc/$p/fd/*; do readlink "$l"; done; done 2>/dev/null | sed -nE 's#^.*/rollout-[^/]*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$#\1#p' | sort -u)
-  in=
-  for i in $ids; do printf 'F\t%s\n' "$i"; in="$in,'$i'"; done
-  if [ -n "$in" ]; then
-    q="with recursive tr(id) as (select id from threads where id in ($(printf %s "$in" | cut -c2-)) union select e.child_thread_id from thread_spawn_edges e join tr on e.parent_thread_id = tr.id) select t.id, t.name, t.cwd, t.created_at_ms as created, t.rollout_path as path, t.agent_nickname as nick, t.agent_path as apath, t.model, t.reasoning_effort as effort, e.parent_thread_id as parent from threads t join tr on t.id = tr.id left join thread_spawn_edges e on e.child_thread_id = t.id"
-    db=$X/state_5.sqlite
-    if command -v sqlite3 >/dev/null 2>&1; then js=$(sqlite3 -readonly -json "$db" "$q" 2>/dev/null)
-    elif command -v python3 >/dev/null 2>&1; then js=$(python3 -c 'import sqlite3,json,sys
-c=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True); c.row_factory=sqlite3.Row
-print(json.dumps([dict(r) for r in c.execute(sys.argv[2])]))' "$db" "$q" 2>/dev/null)
-    else js=; fi
-    printf 'Q\t%s\n' "$(printf %s "$js" | tr -d '\n')"
-    printf %s "$js" | grep -oE '"path":"[^"]*"' | sed 's/^"path":"//; s/"$//' | while IFS= read -r f; do printf 'W\t%s\t%s\t%s\n' "$f" "$(stat -c %Y "$f" 2>/dev/null)" "$(tail -c 65536 "$f" 2>/dev/null | grep -oE '"type":"(task_started|task_complete|turn_aborted)"' | tail -1)"; done
-  fi
-fi
-if [ -n "$gp" ]; then
-  dl=$(for p in $gp; do for l in /proc/$p/fd/*; do readlink "$l"; done 2>/dev/null | sed -nE "s#^.*/antigravity-cli/(conversations/([0-9a-f-]{36})\.db|brain/([0-9a-f-]{36}))\$#D\t$p\t\2\3#p"; done | sort -u)
-  [ -n "$dl" ] && printf '%s\n' "$dl"
-  q=$(printf '%s\n' "$dl" | cut -f3 | sort -u | tr '\n' ' ')
-  if [ -n "$dl" ] && cd "$A/brain" 2>/dev/null; then
-    seen=' '
-    while [ -n "$q" ]; do
-      set -- $q; c=$1; shift; q="$*"
-      case "$seen" in *" $c "*) continue;; esac; seen="$seen$c "
-      g="$c/.system_generated"
-      printf 'G\t%s\t%s\n' "$c" "$(stat -c '%W %Y' "$g/logs/transcript.jsonl" 2>/dev/null)"
-      for s in "$g"/subagents/*.json; do
-        [ -e "$s" ] || continue
-        printf 'S\t%s\t%s\n' "$c" "$(tr -d '\n' < "$s")"
-        k=$(basename "$s" .json); q="$q $k"
-        tf="$k/.system_generated/logs/transcript.jsonl"
-        mt=$(stat -c %Y "$tf" 2>/dev/null) || continue
-        case "$known" in *" $k:$mt "*) ;; *) printf 'U\t%s\t%s\n' "$k" "$mt"; tail -c 262144 "$tf" | sed "s/^/T\t$k\t/";; esac
-      done
-    done
-  fi
-fi
-exit 0`;
 
 // Antigravity transcript end -> {done, model, task, start}.
 function agyParse(text) {
@@ -393,6 +328,8 @@ export default class Agents extends View {
     // Process table (pid -> {ppid, start, args}), children by ppid; one ps call per poll.
     this.procs = new Map();
     this.kidsOf = new Map();
+    // Native Windows only: the known pids Get-Process found running (null: not asked, or no complete answer).
+    this.alive = null;
     // Codex/Antigravity sub-agents and one-shot CLIs, per terminal address: trees of virtual items.
     this.cx = new Map();
     this.ag = new Map();
@@ -407,6 +344,11 @@ export default class Agents extends View {
     this.sig = "";
     // agents-plus: terminals on other machines (`<machine>/<terminal>`), per machine name: their own state, polled apart.
     this.remote = new Map();
+    // Linux/WSL: this machine's live Claude session files (pid -> json), as a machine's round reads them.
+    this.sessions = new Map();
+    // Claude Code's folder here: CLAUDE, or on native Windows CLAUDE_CONFIG_DIR when set.
+    this.claudeDir = CLAUDE;
+    this.claudeDirAt = 0;
     // Background work starts only in a live window (a check runs init() for real); every task below
     // belongs to this view, so a reload or close stops it and the new build's init() registers it again.
     if (checking()) return;
@@ -438,11 +380,32 @@ export default class Agents extends View {
     });
   }
 
+  // "macos", "linux" (Linux, or Windows with WSL) or "windows" (native); null while the window is not known
+  // (poll() then does nothing, so no platform's tools run or folder watches start on a guess). Settled once
+  // known: switching WSL needs an app restart.
+  mode() {
+    if (!this.modeKnown) this.modeKnown = hostMode(window(), settings());
+    return this.modeKnown ?? null;
+  }
+
   // Finds new agent terminals and refreshes what's cheap; process lookups happen once per terminal.
   async poll(cx, gen = this.gen) {
+    const mode = this.mode();
+    if (!mode) return;
+    // Linux/WSL: this machine is polled like another one, in one round of LINUX_SCRIPT.
+    if (mode === "linux") return this.pollLinux(cx, gen);
+    const feat = FEATURES[mode];
+    const win = mode === "windows";
     const now = Date.now();
     const cur = () => gen === this.gen;
     const at = (st) => { if (cur()) this.stage = st; };
+    // Read once (Herdr's environment doesn't change while it runs), before any session; a failed read is retried later.
+    if (win && now >= this.claudeDirAt) {
+      this.claudeDirAt = now + 600000;
+      at("CLAUDE_CONFIG_DIR");
+      const r = await exec("powershell", psArgv(WIN_ENV, ["CLAUDE_CONFIG_DIR"]), { timeout: 10000 }).catch(() => null);
+      if (r && r.code === 0) { this.claudeDir = configDir(r.stdout, home(), ".claude"); this.claudeDirAt = Infinity; }
+    }
     const live = terminals().filter((k) => k.state === "live" && !String(k.address).includes("/"));
     const seen = new Set();
     let dirty = false;
@@ -458,9 +421,23 @@ export default class Agents extends View {
       at("knownAgents");
       this.known = await knownAgents().catch(() => this.known);
     }
-    at("ps");
-    await this.scanProcs();
-    if (!cur()) return;
+    // Native Windows has no ps: no process table, so no one-shot CLI rows (cliTree finds no root).
+    if (feat.cliRows) {
+      at("ps");
+      await this.scanProcs();
+      if (!cur()) return;
+    }
+    // Native Windows: no process table, so which known pids (terminals', Claude's) still run, in one call;
+    // null when PowerShell gave no complete answer (then nothing is taken for gone).
+    if (win) {
+      const pids = [...new Set([...this.info.values()].flatMap((i) => [i.pid, i.claudePid]).filter((p) => Number.isInteger(p) && p > 0))];
+      if (pids.length) {
+        at("Get-Process");
+        const r = await exec("powershell", psArgv(WIN_ALIVE, [pids.join(" ")]), { timeout: 20000 }).catch(() => null);
+        this.alive = parseAlive(r?.stdout);
+        if (!cur()) return;
+      } else this.alive = new Set();
+    }
     // One-shot CLIs first, from this ps table alone, so a slow step below can't hold them back.
     for (const [addr, inf] of this.info) this.cli.set(addr, [...this.cliTree(inf.pid), ...(this.orphRows?.get(addr) ?? [])]);
     for (const k of live) {
@@ -469,8 +446,13 @@ export default class Agents extends View {
       seen.add(k.address);
       let inf = this.info.get(k.address);
       if (!inf || inf.kind !== kind) { inf = { kind, at: 0 }; this.info.set(k.address, inf); }
-      // The terminal's own process (root of its process tree), re-asked when it's gone.
-      if (!inf.pid || !this.procs.has(inf.pid)) {
+      // The terminal's own process (root of its process tree), re-asked when it's gone. Native Windows has no
+      // process table: the answer is kept until Get-Process says that pid is gone (no pid: asked again after 60 s).
+      const ask = win
+        ? !inf.hcAt || (inf.pid ? Boolean(this.alive) && !this.alive.has(inf.pid) : now - inf.hcAt > 60000)
+        : !inf.pid || !this.procs.has(inf.pid);
+      if (ask) {
+        if (win) inf.hcAt = now;
         try {
           at(`hc get ${k.address}`);
           const d = JSON.parse((await hc(["get", k.address])).stdout);
@@ -482,7 +464,10 @@ export default class Agents extends View {
         if (now - inf.at >= 30000) {
           inf.at = now;
           at(`claude session ${k.address}`);
+          const was = inf.claudePid;
           if (await this.claudeSession(k.address, inf, cx)) dirty = true;
+          // Just found running (its session file): live until the next Get-Process says otherwise.
+          if (win && this.alive && inf.claudePid && inf.claudePid !== was) this.alive.add(inf.claudePid);
           if (inf.dir) await this.loadNotes(inf);
         }
         if (inf.modelDirty && now - (inf.modelAt ?? 0) > 15000) { await this.loadModel(inf); dirty = true; }
@@ -502,14 +487,15 @@ export default class Agents extends View {
     if (!cur()) return;
     // One-shot CLIs under each agent terminal: every poll, from the ps table already read.
     at("cli orphans");
-    const orphans = await this.cliOrphans([...this.info.values()].map((i) => i.pid)).catch(() => new Map());
+    const orphans = feat.cliOrphans ? await this.cliOrphans([...this.info.values()].map((i) => i.pid)).catch(() => new Map()) : new Map();
     this.orphRows = orphans;
     for (const [addr, inf] of this.info) this.cli.set(addr, [...this.cliTree(inf.pid), ...(orphans.get(addr) ?? [])]);
     // Codex and Antigravity sub-agents: open files (lsof) every 8 s.
     if (now - this.extAt >= 8000) {
       this.extAt = now;
       const byKind = (kd) => live.filter((k) => this.info.get(k.address)?.kind === kd);
-      const cxt = byKind("codex"), agt = byKind("agy");
+      // Off on native Windows (no lsof): no rows rather than a guess.
+      const cxt = feat.codexSubs ? byKind("codex") : [], agt = feat.agySubs ? byKind("agy") : [];
       at("codex/agy sub-agents");
       if (cxt.length) await this.loadCodex(cxt, now).catch(() => {}); else this.cx.clear();
       if (agt.length) await this.loadAgy(agt, now).catch(() => {}); else this.ag.clear();
@@ -517,8 +503,32 @@ export default class Agents extends View {
     if (!cur()) return;
     at(null);
     const sig = JSON.stringify([...this.cx, ...this.ag, ...this.cli].map(([a, l]) => [a, this.sigOf(l)]))
-      + JSON.stringify([...this.info.values()].map((i) => [i.claudePid && this.procs.has(i.claudePid), i.notesSig]));
+      + JSON.stringify([...this.info.values()].map((i) => [i.claudePid && (this.alive ? this.alive.has(i.claudePid) : this.procs.has(i.claudePid)), i.notesSig]));
     if (sig !== this.sig) { this.sig = sig; dirty = true; }
+    if (dirty) cx.notify();
+  }
+
+  // Linux, and Windows with WSL: this machine's agent terminals in one round of LINUX_SCRIPT, run here and read
+  // as another machine's is (pollMachine with the view's own state). Polls every round: no folder watch, which
+  // Linux may reject for a large tree. `gen`: as in poll(); a superseded round changes nothing.
+  async pollLinux(cx, gen) {
+    const cur = () => gen === this.gen;
+    const self = this;
+    const run = { get dead() { return !cur(); }, get stage() { return self.stage; }, set stage(v) { if (cur()) self.stage = v; } };
+    const now = Date.now();
+    if (CLI_OWN_ICON && now - this.knownAt > 600000) {
+      this.knownAt = now;
+      run.stage = "knownAgents";
+      this.known = await knownAgents().catch(() => this.known);
+      if (!cur()) return;
+    }
+    // No folder watch here: one left from another path would never be cancelled.
+    for (const w of this.watches.values()) w.pending?.cancel();
+    this.watches.clear();
+    const terms = terminals().filter((k) => k.state === "live" && !String(k.address).includes("/") && kindOf(k));
+    const dirty = await this.pollMachine(null, terms, run, this);
+    if (!cur()) return;
+    run.stage = null;
     if (dirty) cx.notify();
   }
 
@@ -630,36 +640,37 @@ export default class Agents extends View {
   // <task-notification> statuses from the parent session's transcript, read from where the last read stopped.
   async loadNotes(inf) {
     if (!inf.slug || !inf.sid) return;
-    const file = `${CLAUDE}/projects/${inf.slug}/${inf.sid}.jsonl`;
+    const file = `${this.claudeDir}/projects/${inf.slug}/${inf.sid}.jsonl`;
     if (inf.notesFile !== file) { inf.notesFile = file; inf.notesOff = 0; inf.notes = new Map(); }
-    const r = await exec("/bin/sh", ["-c", NOTES_SCRIPT, "agents-plus", file, String(inf.notesOff)], { timeout: 60000 }).catch(() => null);
+    const r = this.mode() === "windows"
+      ? await exec("powershell", psArgv(WIN_NOTES, [file, String(inf.notesOff)]), { timeout: 60000 }).catch(() => null)
+      : await exec("/bin/sh", ["-c", NOTES_SCRIPT, "agents-plus", file, String(inf.notesOff)], { timeout: 60000 }).catch(() => null);
     if (!r?.stdout) return;
-    for (const line of r.stdout.split("\n")) {
-      const [a, b, c] = line.split("\t");
-      if (a === "RESET") { inf.notesOff = 0; inf.notes = new Map(); continue; }
-      if (a === "OFF") { inf.notesOff += Number(b) || 0; continue; }
-      if (!a || !b) continue;
-      const at = c ? Date.parse(c) || 0 : 0;
-      const old = inf.notes.get(a);
-      if (!old || at >= old.at) inf.notes.set(a, { status: b, at });
-    }
-    inf.notesSig = [...inf.notes].map(([k, v]) => k + v.status + v.at).join();
+    applyNotes(inf, r.stdout);
   }
 
   // The terminal's Claude process: the terminal's own pid, its foreground, or a child of its shell.
   async claudeSession(addr, inf, cx) {
-    let s = await readSession(inf.claudePid);
+    const dir = this.claudeDir;
+    let s = await readSession(dir, inf.claudePid);
     if (!s) {
       inf.claudePid = null;
       let d = null;
       try { d = JSON.parse((await hc(["get", addr])).stdout); } catch {}
       for (const p of [d?.foreground?.pid, d?.pid]) {
-        if ((s = await readSession(p))) { inf.claudePid = p; break; }
+        if ((s = await readSession(dir, p))) { inf.claudePid = p; break; }
       }
-      if (!s && d?.pid) {
+      // Native Windows: no pgrep; any process below the terminal's with a session file (Win32_Process).
+      // Without a pid from Herdr there is nothing to start from: no sub-agents for that terminal.
+      if (!s && d?.pid && this.mode() === "windows") {
+        const pg = await exec("powershell", psArgv(WIN_SESSIONS, [dir, String(d.pid)]), { timeout: 20000 }).catch(() => null);
+        for (const p of parseSessionPids(pg?.stdout)) {
+          if ((s = await readSession(dir, p))) { inf.claudePid = p; break; }
+        }
+      } else if (!s && d?.pid) {
         const pg = await exec("pgrep", ["-P", String(d.pid)]).catch(() => null);
         for (const p of (pg?.stdout ?? "").split(/\s+/).filter(Boolean)) {
-          if ((s = await readSession(p))) { inf.claudePid = Number(p); break; }
+          if ((s = await readSession(dir, p))) { inf.claudePid = Number(p); break; }
         }
       }
     }
@@ -671,7 +682,7 @@ export default class Agents extends View {
     if (s.sessionId === inf.sid && slugOf(s.cwd) === inf.slug) return false;
     inf.sid = s.sessionId;
     inf.slug = slugOf(s.cwd);
-    inf.dir = `${CLAUDE}/projects/${inf.slug}/${inf.sid}/subagents`;
+    inf.dir = `${dir}/projects/${inf.slug}/${inf.sid}/subagents`;
     await this.loadModel(inf);
     await this.loadSubs(inf.dir, inf);
     await this.loadNotes(inf);
@@ -684,35 +695,22 @@ export default class Agents extends View {
     inf.modelDirty = false;
     if (!inf.slug || !inf.sid) return;
     // The end first; a longer end only when that holds no real assistant turn (e.g. only "<synthetic>").
+    const file = `${this.claudeDir}/projects/${inf.slug}/${inf.sid}.jsonl`;
     for (const bytes of ["262144", "4194304"]) {
-      const r = await exec("tail", ["-c", bytes, `${CLAUDE}/projects/${inf.slug}/${inf.sid}.jsonl`]).catch(() => null);
-      const lines = (r?.stdout ?? "").split("\n");
-      for (let i = lines.length - 1; i >= 0; i--) {
-        if (!lines[i].includes('"assistant"')) continue;
-        try {
-          const j = JSON.parse(lines[i]);
-          const m = j?.type === "assistant" ? j.message?.model : null;
-          if (m && m !== "<synthetic>") { inf.model = m; return; }
-        } catch {}
-      }
+      const r = this.mode() === "windows"
+        ? await exec("powershell", psArgv(WIN_TAIL, [file, bytes])).catch(() => null)
+        : await exec("tail", ["-c", bytes, file]).catch(() => null);
+      const m = lastAssistantModel(r?.stdout ?? "");
+      if (m) { inf.model = m; return; }
     }
   }
 
   async loadSubs(dir, inf) {
     if (inf) inf.subsAt = Date.now();
-    const r = await exec("/bin/sh", ["-c", SUBS_SCRIPT, "agents-plus", dir]).catch(() => null);
-    const list = [];
-    for (const line of (r?.stdout ?? "").split("\n")) {
-      const [id, times, json] = line.split("\t");
-      if (!id || !json) continue;
-      try {
-        const meta = JSON.parse(json);
-        const [b, m] = (times ?? "").trim().split(/\s+/).map(Number);
-        list.push({ ...meta, id, start: b ? b * 1000 : null, end: m ? m * 1000 : null });
-      } catch {}
-    }
-    list.sort((x, y) => (x.start ?? 0) - (y.start ?? 0));
-    this.subs.set(dir, list);
+    const r = this.mode() === "windows"
+      ? await exec("powershell", psArgv(WIN_SUBS, [dir])).catch(() => null)
+      : await exec("/bin/sh", ["-c", SUBS_SCRIPT, "agents-plus", dir]).catch(() => null);
+    this.subs.set(dir, parseSubs(r?.stdout ?? ""));
   }
 
   // Codex: the app-server daemon is shared by every codex TUI, so open rollouts say which threads are live,
@@ -926,8 +924,10 @@ export default class Agents extends View {
   }
 
   // `run`: this round's {stage, dead}; once the loop gave up on it (dead), it changes nothing.
-  async pollMachine(on, terms, run = { stage: null, dead: false }) {
-    let R = this.remote.get(on);
+  // `local`: this machine on Linux/WSL (pollLinux): `on` is null, the state is the view's own (R = this),
+  // addresses have no machine prefix and LINUX_SCRIPT runs here.
+  async pollMachine(on, terms, run = { stage: null, dead: false }, local = null) {
+    let R = local ?? this.remote.get(on);
     if (!R) {
       R = { on, info: new Map(), procs: new Map(), kidsOf: new Map(), cfg: { codex: null, agy: null }, sessions: new Map(),
         subs: new Map(), cx: new Map(), ag: new Map(), cli: new Map(), envOf: new Map(), agyCache: new Map(), sig: "" };
@@ -960,13 +960,16 @@ export default class Agents extends View {
       const pid = inf.pid ? [inf.pid, ...this.descendants(inf.pid, R)].find((p) => R.sessions.has(p)) : null;
       const s = pid ? R.sessions.get(pid) : null;
       inf.claudePid = pid ?? null;
-      if (!s) { inf.sid = inf.dir = inf.slug = null; continue; }
+      // The model came from that session's transcript: a new session (or none) starts without it.
+      if (!s) { inf.sid = inf.dir = inf.slug = inf.model = inf.modelKey = null; continue; }
       if (s.sessionId !== inf.sid || slugOf(s.cwd) !== inf.slug) {
-        inf.sid = s.sessionId; inf.slug = slugOf(s.cwd); inf.dir = `${on}:${inf.sid}`;
-        inf.notesOff = 0; inf.notes = new Map(); inf.notesSig = "";
+        if (s.sessionId !== inf.sid) inf.model = null;
+        inf.sid = s.sessionId; inf.slug = slugOf(s.cwd); inf.dir = `${on ?? "local"}:${inf.sid}`;
+        inf.notesOff = 0; inf.notes = new Map(); inf.notesSig = ""; inf.modelKey = null;
       }
       bySid.set(inf.sid, inf);
-      args.push(`C:${inf.slug}:${inf.sid}:${inf.notesOff ?? 0}`);
+      // The model scan is skipped while the transcript's size and mtime stay those of the last scan.
+      args.push(`C:${inf.slug}:${inf.sid}:${inf.notesOff ?? 0}${inf.modelKey ? `:${inf.modelKey}` : ""}`);
     }
     const termOf = (kd) => [...R.info].filter(([, i]) => i.kind === kd && i.pid);
     const cxTerms = termOf("codex"), agTerms = termOf("agy");
@@ -980,72 +983,30 @@ export default class Agents extends View {
     const orphans = this.remoteOrphans(R);
     for (const f of orphans) if (!R.envOf.has(f.key)) args.push(`E:${f.pid}`);
 
-    run.stage = "remote script";
-    const r = await exec("sh", ["-c", REMOTE_SCRIPT, "agents-plus", ...args], { on, timeout: REMOTE_EXEC_MS }).catch(() => null);
+    run.stage = local ? "linux script" : "remote script";
+    const r = await exec("sh", ["-c", LINUX_SCRIPT, "agents-plus", ...args], local ? { timeout: REMOTE_EXEC_MS } : { on, timeout: REMOTE_EXEC_MS }).catch(() => null);
     if (run.dead) return false;
     // Unreachable or failing: no rows rather than old ones.
     if (!r?.stdout) return this.clearRemote(R);
     run.stage = null;
     const now = Date.now();
-    const procs = new Map(), kids = new Map(), sessions = new Map(), subs = new Map();
-    const open = new Set(), st = new Map(), dpids = new Map(), times = new Map(), recs = [];
-    let rows = [], tail = null;
-    const tails = new Map();
-    for (const line of r.stdout.split("\n")) {
-      if (line.startsWith("P ")) {
-        const m = /^P\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-        if (!m) continue;
-        const pid = +m[1], ppid = +m[2];
-        procs.set(pid, { pid, ppid, start: now - etimeMs(m[3]), args: m[4] });
-        if (!kids.has(ppid)) kids.set(ppid, []);
-        kids.get(ppid).push(pid);
-        continue;
-      }
-      const f = line.split("\t");
-      const [tag, a, b] = f;
-      if (tag === "T") { if (tail && tail.id === a) tail.lines.push(f.slice(2).join("\t")); continue; }
-      if (tag === "C") { try { const j = JSON.parse(b); if (j?.sessionId && j?.cwd) sessions.set(+a, j); } catch {} }
-      else if (tag === "K") {
-        if (a === "codex") R.cfg.codex = /model\s*=\s*"([^"]+)"/.exec(b ?? "")?.[1] ?? null;
-        else if (a === "agy") { try { R.cfg.agy = JSON.parse(b || "null")?.model ?? null; } catch { R.cfg.agy = null; } }
-      } else if (tag === "Z") { if (!subs.has(`${on}:${a}`)) subs.set(`${on}:${a}`, []); }
-      else if (tag === "A") {
-        const dir = `${on}:${a}`;
-        try {
-          const meta = JSON.parse(f.slice(4).join("\t"));
-          const [bt, mt] = (f[3] ?? "").trim().split(/\s+/).map(Number);
-          if (!subs.has(dir)) subs.set(dir, []);
-          subs.get(dir).push({ ...meta, id: b, start: bt ? bt * 1000 : null, end: mt ? mt * 1000 : null });
-        } catch {}
-      } else if (tag === "R") { const inf = bySid.get(a); if (inf) { inf.notesOff = 0; inf.notes = new Map(); } }
-      else if (tag === "N") {
-        const inf = bySid.get(a);
-        if (!inf || !b || !f[3]) continue;
-        const at = f[4] ? Date.parse(f[4]) || 0 : 0;
-        const old = inf.notes.get(b);
-        if (!old || at >= old.at) inf.notes.set(b, { status: f[3], at });
-      } else if (tag === "O") { const inf = bySid.get(a); if (inf) inf.notesOff = (inf.notesOff ?? 0) + (Number(b) || 0); }
-      else if (tag === "M") { const inf = bySid.get(a); if (inf && b) inf.model = b; }
-      else if (tag === "E") { for (const o of orphans) if (o.pid === +a) R.envOf.set(o.key, b || null); }
-      else if (tag === "F") { if (UUID.test(a)) open.add(a); }
-      else if (tag === "Q") { try { rows = JSON.parse(b || "[]"); } catch { rows = []; } }
-      else if (tag === "W") st.set(a, { end: (Number(b) || 0) * 1000, running: !/task_complete|turn_aborted/.test(f[3] ?? "") });
-      else if (tag === "D") { if (UUID.test(b)) { if (!dpids.has(+a)) dpids.set(+a, new Set()); dpids.get(+a).add(b); } }
-      else if (tag === "G") { const [bt, mt] = (b ?? "").trim().split(/\s+/).map(Number); times.set(a, { start: bt ? bt * 1000 : null, end: mt ? mt * 1000 : null }); }
-      else if (tag === "S") { try { const j = JSON.parse(f.slice(2).join("\t")); if (UUID.test(j.conversationId ?? "")) recs.push({ parent: a, ...j }); } catch {} }
-      else if (tag === "U") { tail = { id: a, end: (Number(b) || 0) * 1000, lines: [] }; tails.set(a, tail); }
-    }
-    R.procs = procs; R.kidsOf = kids; R.sessions = sessions;
-    for (const l of subs.values()) l.sort((x, y) => (x.start ?? 0) - (y.start ?? 0));
-    R.subs = subs;
-    for (const inf of bySid.values()) inf.notesSig = [...inf.notes].map(([k, v]) => k + v.status + v.at).join();
+    const got = parseRound(r.stdout, now);
+    const { open, rows, st, dpids, times, recs, tails } = got;
+    Object.assign(R.cfg, got.cfg);
+    for (const [sid, events] of got.notes) { const inf = bySid.get(sid); if (inf) applyNoteEvents(inf, events); }
+    for (const [sid, m] of got.models) { const inf = bySid.get(sid); if (inf) inf.model = m; }
+    for (const [sid, k] of got.modelKeys) { const inf = bySid.get(sid); if (inf) inf.modelKey = k; }
+    for (const o of orphans) if (got.env.has(o.pid)) R.envOf.set(o.key, got.env.get(o.pid) || null);
+    R.procs = got.procs; R.kidsOf = got.kids; R.sessions = got.sessions;
+    R.subs = new Map([...got.subs].map(([sid, l]) => [`${on ?? "local"}:${sid}`, l]));
+    for (const inf of bySid.values()) inf.notesSig = notesSig(inf);
     // A main Codex/Antigravity row's model: its argv, else that machine's config.
     for (const inf of R.info.values()) if (inf.kind === "codex" || inf.kind === "agy") inf.model = inf.argvModel ?? R.cfg[inf.kind] ?? null;
     // One-shot CLIs: under the terminal's process, or orphaned and placed by HC_TERMINAL_ID (that machine's id).
     const byT = new Map();
     for (const o of this.remoteOrphans(R)) {
       const t = R.envOf.get(o.key);
-      const addr = t ? `${on}/${t}` : null;
+      const addr = t ? (on ? `${on}/${t}` : t) : null;
       if (!addr || !R.info.has(addr)) continue;
       if (!byT.has(addr)) byT.set(addr, []);
       byT.get(addr).push(this.cliNode(o.pid, o.p, o.o, R));
@@ -1097,7 +1058,8 @@ export default class Agents extends View {
   // transcript changes mark its model for a (throttled) re-read and read new notifications.
   watch(slug, cx) {
     if (this.watches.has(slug)) return;
-    const root = `${CLAUDE}/projects/${slug}`;
+    const root = `${this.claudeDir}/projects/${slug}`;
+    const win = this.mode() === "windows";
     const w = { failed: false };
     this.watches.set(slug, w);
     cx.spawn(async (cx) => {
@@ -1106,12 +1068,13 @@ export default class Agents extends View {
           w.pending = watchFolder(root);
           const paths = await w.pending;
           if (this.watches.get(slug) !== w || !paths.length) continue;
-          const all = paths.some((p) => p === root || p === `${root}/`);
           let dirty = false;
           for (const inf of this.info.values()) {
             if (inf.slug !== slug || !inf.sid) continue;
-            if (all || paths.some((p) => p.includes(`/${inf.sid}/subagents`))) { await this.loadSubs(inf.dir, inf); dirty = true; }
-            if (all || paths.some((p) => p.endsWith(`/${inf.sid}.jsonl`))) {
+            // Windows reports backslashed paths; watchHits compares them with forward slashes there.
+            const hit = watchHits(paths, root, inf.sid, win);
+            if (hit.subs) { await this.loadSubs(inf.dir, inf); dirty = true; }
+            if (hit.notes) {
               const before = inf.notesSig;
               await this.loadNotes(inf);
               if (inf.notesSig !== before) dirty = true;
@@ -1146,8 +1109,9 @@ export default class Agents extends View {
     const ctx = inf.on ? this.remote.get(inf.on) : this;
     if (!ctx) return [];
     const out = [];
-    // A dead Claude process leaves no live sub-agents.
-    if (inf.dir && (!inf.claudePid || ctx.procs.size === 0 || ctx.procs.has(inf.claudePid))) {
+    // A dead Claude process leaves no live sub-agents. Native Windows (ctx.alive): Get-Process's answer.
+    const live = ctx.alive ? ctx.alive.has(inf.claudePid) : ctx.procs.size === 0 || ctx.procs.has(inf.claudePid);
+    if (inf.dir && (!inf.claudePid || live)) {
       for (const s of ctx.subs.get(inf.dir) ?? []) {
         if ((s.spawnDepth ?? 1) !== 1 || this.claudeOver(s, inf)) continue;
         out.push({

@@ -1,12 +1,13 @@
 // files-plus: what the right-click menu does to a file or folder, and typing a file reference into the
 // agent's input line.
 //
-// Parts are adapted from the files-plus mod in linziyanleo/herdr-mods (MIT License,
+// Parts (here and in fsops.js) are adapted from the files-plus mod in linziyanleo/herdr-mods (MIT License,
 // Copyright (c) 2026 方壶 (linziyanleo)): the paste-through-the-clipboard way of typing into a terminal
 // (their pasteCaptured), the name check, the exists check, the no-clobber create and rename shell lines.
 // See THIRD_PARTY.md for the license text.
-import { exec, focused, panes, terminals, window, run } from "herdr";
-import { inside } from "./logic.js";
+import { exec, focused, panes, terminals, window, settings, run } from "herdr";
+import { hostKind, baseOf, parentOf, joinPath, isAbsPath, isRootPath } from "./logic.js";
+import * as F from "./fsops.js";
 
 // The panel and its menu/dialog are separate copies of this mod in one VM. After a change the dialog
 // tells the panel to reload (and which folder to open, so a new item shows).
@@ -16,24 +17,44 @@ function changed(open, gone) {
   b.dirty = Date.now(); b.open = open ?? null; b.gone = gone ?? null;
 }
 
-export const basename = (p) => String(p ?? "").split("/").filter(Boolean).pop() ?? String(p ?? "");
-export const dirname = (p) => p.slice(0, p.lastIndexOf("/")) || "/";
-export const join = (dir, name) => (dir.endsWith("/") ? dir + name : `${dir}/${name}`);
-// `path` relative to `dir` ("." for dir itself), or null when it is outside.
-export function relative(dir, path) {
-  if (!inside(path, dir)) return null;
-  return path === dir ? "." : path.slice((dir.endsWith("/") ? dir : dir + "/").length);
+export const basename = baseOf;
+export const dirname = parentOf;
+export const join = joinPath;
+// `path` relative to `dir` ("." for dir itself, in dir's separators), or null when it is outside.
+export const relative = F.relativeNative;
+
+// This computer: "macos", "linux", "wsl" (Windows with WSL: commands run in the distro) or "windows".
+const localKind = () => hostKind(window()?.platform, settings()?.wsl);
+
+// Linux / WSL: which trash and file-manager programs exist, asked once in a while (Delete and Show in
+// File Manager stay hidden until the answer says they work).
+const tools = () => globalThis[Symbol.for("herdr.plus.files.tools.v1")] ??= { list: null, at: 0, busy: 0 };
+export function probeTools(cx) {
+  const kind = localKind(), t = tools(), now = Date.now();
+  if ((kind !== "linux" && kind !== "wsl") || (t.busy && now - t.busy < 60000) || (t.list && now - t.at < 600000)) return;
+  t.busy = now;
+  cx.spawn(async () => {
+    try {
+      const r = await exec("sh", ["-c", F.PROBE_SH, "files-plus", ...F.TOOLS], { timeout: 15000 });
+      t.list = r.code === 0 ? r.stdout.split("\n").map((x) => x.trim()).filter(Boolean) : [];
+    } catch { t.list = []; }
+    t.at = Date.now(); t.busy = 0;
+  });
 }
 
-// This Mac (not another machine): Reveal in Finder and Delete (to the Trash) are offered only here.
-export const thisMac = (on) => !on && window()?.platform === "macos";
+// What a target's place offers (fsops.js place): another machine gets the sh file actions only.
+export function placeOf(target) {
+  return target.on ? F.place(null, []) : F.place(localKind(), tools().list ?? []);
+}
 
-async function checked(command, args, on) {
-  const r = await exec(command, args, { on, timeout: 60000 });
+async function checked(command, args, on, timeout = 60000) {
+  const r = await exec(command, args, { on, timeout });
   if (r.code !== 0) throw new Error(r.stderr.trim() || r.stdout.trim() || `${command} failed`);
   return r;
 }
 const sh = (script, args, on) => checked("sh", ["-c", script, "files-plus", ...args], on);
+// Native Windows: Windows PowerShell, which every Windows has (Herdr's shipped files mod uses it too).
+const ps = (script, timeout) => checked("powershell", F.psArgs(script), null, timeout);
 
 // The terminal the panel follows (the focused one), captured when the menu opens.
 export function captureTerminal() {
@@ -46,16 +67,10 @@ export function captureTerminal() {
 const machineOf = (addr) => (String(addr).includes("/") ? String(addr).split("/")[0] : null);
 export const sameMachine = (target) => Boolean(target.term) && machineOf(target.term.terminal) === (target.on ?? null);
 
-// What goes into the input line. Claude Code: "@<path> " (quoted when it has spaces or quotes); other
-// programs: the plain path (shell-quoted only when needed). Relative to the terminal's folder when the
-// item is inside it, so the agent resolves it from its cwd; otherwise absolute.
+// What goes into the input line (fsops.js referenceText).
 export function reference(target) {
-  if (/[\x00-\x1f\x7f]/.test(target.path)) throw new Error("Paths with control characters cannot be sent");
-  const rel = target.term?.cwd ? relative(target.term.cwd, target.path) : null;
-  const path = rel && rel !== "." ? rel : target.path;
   const program = terminals().find((t) => t.address === target.term?.terminal)?.program;
-  if (program?.key === "claude") return `@${/[\s'"\\]/.test(path) ? JSON.stringify(path) : path} `;
-  return `${/[^\w@%+=:,./-]/.test(path) ? `'${path.replace(/'/g, "'\\''")}'` : path} `;
+  return F.referenceText(target.path, target.term?.cwd ?? null, program?.key ?? null);
 }
 
 // Types the reference without pressing Enter. herdr-core's `send` always submits and `keys` presses
@@ -83,13 +98,11 @@ export async function sendToAgent(target, cx) {
   }
 }
 
-export function validateName(name) {
-  if (!name.trim() || name === "." || name === ".." || /[/\\\x00-\x1f\x7f]/.test(name)) throw new Error("Enter a name without slashes or control characters");
-  return name;
-}
+export const validateName = F.validateName;
 
-async function exists(path, on) {
-  const r = await exec("sh", ["-c", '[ -e "$1" ] || [ -L "$1" ]', "files-plus", path], { on });
+async function exists(path, on, ops) {
+  const r = ops === "windows" ? await exec("powershell", F.psArgs(F.WIN.exists(path)))
+    : await exec("sh", ["-c", F.EXISTS_SH, "files-plus", path], { on });
   if (r.code !== 0 && r.code !== 1) throw new Error(r.stderr || "Cannot check this path");
   return r.code === 0;
 }
@@ -97,40 +110,57 @@ async function exists(path, on) {
 // Where New file / New folder go: inside a folder, beside a file.
 export const destination = (target) => (target.kind === "file" ? dirname(target.path) : target.path);
 
-// Never replaces an existing item: `set -C` refuses to clobber, mkdir fails on an existing name.
+// Never replaces an existing item: `set -C` / CreateNew refuse to clobber, mkdir fails on an existing name.
 export async function createEntry(target, kind, name) {
-  validateName(name);
+  const { ops } = placeOf(target);
+  validateName(name, ops === "windows");
   const dir = destination(target), path = join(dir, name);
-  if (await exists(path, target.on)) throw new Error(`“${name}” already exists here`);
-  if (kind === "file") await sh('set -C; : > "$1"', [path], target.on);
+  if (await exists(path, target.on, ops)) throw new Error(`“${name}” already exists here`);
+  if (ops === "windows") await ps(kind === "file" ? F.WIN.createFile(path) : F.WIN.mkdir(path));
+  else if (kind === "file") await sh(F.CREATE_FILE_SH, [path], target.on);
   else await checked("mkdir", [path], target.on);
   changed(dir);
   return path;
 }
 
-// mv -n never replaces an existing item; the check after it catches a refused move.
+// mv -n / Rename-Item never replace an existing item; the check after each catches a refused move.
 export async function renameEntry(target, name) {
-  validateName(name);
+  const { ops } = placeOf(target);
+  validateName(name, ops === "windows");
   if (target.kind === "root") throw new Error("The shown folder cannot be renamed here");
   if (name === basename(target.path)) return target.path;
   const path = join(dirname(target.path), name);
-  if (await exists(path, target.on)) throw new Error(`“${name}” already exists here`);
-  await sh('mv -n "$1" "$2" && { [ ! -e "$1" ] && [ ! -L "$1" ]; } || { echo "Could not rename (an item with that name may exist)" >&2; exit 1; }', [target.path, path], target.on);
+  if (await exists(path, target.on, ops)) throw new Error(`“${name}” already exists here`);
+  if (ops === "windows") await ps(F.WIN.rename(target.path, name));
+  else await sh(F.RENAME_SH, [target.path, path], target.on);
   changed(null, target.path);
   return path;
 }
 
-// Never deletes for good: the system's trash command (macOS 15+), else Finder; both keep "Put Back".
-const MAC_TRASH = 'if [ -x /usr/bin/trash ]; then /usr/bin/trash "$1"; else osascript -e "on run argv" -e "tell application \\"Finder\\" to delete (POSIX file (item 1 of argv) as alias)" -e "end run" "$1" >/dev/null; fi';
+// Never deletes for good: macOS's Trash (keeps "Put Back"), the freedesktop Trash on Linux/WSL (gio or
+// trash-put). Where none works, the menu has no Delete; native Windows has none (see fsops.js place()).
 export async function trashEntry(target) {
-  if (target.kind === "root" || !target.path.startsWith("/") || target.path === "/") throw new Error("The shown folder cannot be deleted here");
-  if (!thisMac(target.on)) throw new Error("Delete is only available for files on this Mac");
-  await sh(MAC_TRASH, [target.path], null);
-  if (await exists(target.path, null)) throw new Error("It is still there: the Trash refused it");
+  if (target.kind === "root" || !isAbsPath(target.path) || isRootPath(target.path)) throw new Error("The shown folder cannot be deleted here");
+  const pl = placeOf(target);
+  if (!pl.trash || pl.ops !== "posix") throw new Error(target.on ? "Delete is only available for files on this computer"
+    : pl.ops === "windows" ? "Delete is not available on Windows" : "No trash is available here (install gio or trash-cli)");
+  await sh(pl.kind === "macos" ? F.MAC_TRASH_SH : F.LINUX_TRASH_SH, [target.path], null);
+  if (await exists(target.path, null, pl.ops)) throw new Error(`It is still there: ${pl.trash.bin} refused it`);
   changed(null, target.path);
 }
 
 export async function reveal(target) {
-  if (!thisMac(target.on)) throw new Error("Reveal is only available for files on this Mac");
-  await checked("open", ["-R", target.path], null);
+  const pl = placeOf(target);
+  if (!pl.reveal) throw new Error("Reveal is only available for files on this computer");
+  if (pl.kind === "macos") await checked("open", ["-R", target.path], null);
+  else if (pl.kind === "windows") await ps(F.WIN.reveal(target.path));
+  else if (pl.kind === "wsl") {
+    // The distro's path as Windows sees it (\\wsl.localhost\... or C:\...), shown by Explorer.
+    const w = F.wslPathOut((await checked("wslpath", ["-w", target.path], null)).stdout);
+    await checked("powershell.exe", F.psArgs(F.WIN.reveal(w)), null);
+  } else {
+    // The file manager selects the item (D-Bus FileManager1); else its folder opens.
+    const r = await exec("dbus-send", F.showItemsArgs(target.path), { timeout: 15000 }).catch(() => null);
+    if (r?.code !== 0) await sh(F.XDG_OPEN_SH, [dirname(target.path)], null);
+  }
 }

@@ -4,6 +4,8 @@ import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gp
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking } from "herdr";
 // files-plus/changes-plus: the folder is the focused agent's project or where it opened (tabs).
 import { view, tabBar, startDetector } from "./project.js";
+// Git's root and paths use "/" on every platform (C:/x on Windows); under() also handles a root of "/".
+import { under } from "./logic.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -242,7 +244,7 @@ export default class Changes extends View {
     if (!file) return;
     let lines;
     if (file.fresh || (!this.hasHead && file.status === "A")) {
-      const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
+      const text = await readTextFile(under(root, path), { on }).catch(() => null);
       if (text === null) lines = ["Cannot preview this file (binary, too large, or unreadable)"];
       else if (text.includes("\0")) lines = ["Binary file · no text diff"];
       else {

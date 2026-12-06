@@ -7,7 +7,9 @@ import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, setting
 // files-plus/changes-plus: the folder is the focused agent's project or where it opened (tabs).
 import { view, tabBar, startDetector } from "./project.js";
 // The right-click menu and its dialogs are copies of this mod too (props.role).
-import { bus, captureTerminal, relative } from "./actions.js";
+import { bus, captureTerminal, probeTools } from "./actions.js";
+// Paths on every platform: "/" (macOS, Linux, WSL) or C:\ / UNC (Windows); folder keys stay "/"-separated.
+import { under, relPath, pathKey } from "./logic.js";
 import { openMenu, initOverlay, renderOverlay, closeOverlayView } from "./menu.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
@@ -79,7 +81,8 @@ async function directory(path, on) {
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
-  if (!on && window()?.platform === "windows") return windowsDirectory();
+  // With WSL active, local commands run in the distro (Linux paths): sh, as in Herdr's shipped files mod.
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
   try { r = await exec("sh", ["-c", script, "files", path], { on }); }
@@ -104,6 +107,7 @@ export default class Files extends View {
     if (checking()) return;
     cx.timer.every(500, cx => this.refreshIfDue(cx));
     startDetector(cx);
+    probeTools(cx);
   }
 
   close() { if (this.role) closeOverlayView(this); }
@@ -114,12 +118,12 @@ export default class Files extends View {
     if (!context || b.dirty <= this.dirtySeen) return false;
     this.dirtySeen = b.dirty;
     if (b.gone) {
-      const gone = relative(this.root, b.gone);
+      const gone = relPath(this.root, b.gone);
       if (gone && gone !== ".") for (const folder of [...this.folders]) if (folder === gone || folder.startsWith(gone + "/")) {
         this.folders.delete(folder); this.entries.delete(folder);
       }
     }
-    const open = b.open ? relative(this.root, b.open) : null;
+    const open = b.open ? relPath(this.root, b.open) : null;
     if (open && open !== ".") {
       const parts = open.split("/");
       for (let i = 1; i <= parts.length; i++) this.folders.add(parts.slice(0, i).join("/"));
@@ -168,7 +172,7 @@ export default class Files extends View {
 
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
-    const entries = await directory(path ? `${root}/${path}` : root, on);
+    const entries = await directory(path ? under(root, path) : root, on);
     if (!this.current(context) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
@@ -236,7 +240,7 @@ export default class Files extends View {
           if (request.urgent && request.after > started) context.catchUp = true;
           if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
             const xy = entry.slice(0, 2);
-            marks[`${root}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+            marks[pathKey(under(root, entry.slice(3)))] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
           }
         } else {
           context.watchAt = Date.now();
@@ -279,7 +283,7 @@ export default class Files extends View {
     const context = this.context, root = this.root, on = this.on;
     cx.spawn(async cx => {
       try {
-        const text = await readTextFile(`${root}/${path}`, { on });
+        const text = await readTextFile(under(root, path), { on });
         if (this.file !== path || !this.current(context)) return;
         if (text === null) { this.fileError = "This file is no longer available"; return; }
         if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
@@ -296,14 +300,15 @@ export default class Files extends View {
   menu(path, kind, cx) {
     cx.stop_propagation();
     if (!this.root) return;
-    openMenu({ path: path ? `${this.root}/${path}` : this.root, kind, root: this.root, on: this.on ?? null, term: captureTerminal() });
+    probeTools(cx);
+    openMenu({ path: path ? under(this.root, path) : this.root, kind, root: this.root, on: this.on ?? null, term: captureTerminal() });
   }
 
   rows(prefix, depth, out, t) {
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
-      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[pathKey(under(this.root, path))];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
         .on_mouse_down("right", (_e, cx) => this.menu(path, entry.dir ? "dir" : "file", cx))

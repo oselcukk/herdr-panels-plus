@@ -4,9 +4,12 @@
 // it works in, and publishes it with setShared("plus.projects"); the person's tab pick per terminal is
 // setShared("plus.picks"). Both panels read the same two values, so they always show the same folder.
 // Read-only towards ~/.claude and ~/.codex.
+// macOS and Linux (and Windows with WSL, where local commands run in the distro): the detector runs. Native
+// Windows has no sh or perl: it stays off there for this computer's terminals and the panels show the
+// folder the terminal opened in.
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { terminals, focused, panes, exec, hc, home, shared, setShared } from "herdr";
+import { terminals, focused, panes, exec, hc, home, shared, setShared, window, settings } from "herdr";
 import * as L from "./logic.js";
 
 const PROJECTS = "plus.projects", PICKS = "plus.picks";
@@ -24,6 +27,8 @@ const kindOf = (k) => {
 };
 const slugOf = (cwd) => cwd.replace(/[^A-Za-z0-9]/g, "-");
 const machineOf = (addr) => (String(addr).includes("/") ? String(addr).split("/")[0] : null);
+// This computer: "macos", "linux", "wsl" or "windows" (see logic.js).
+const localKind = () => L.hostKind(window()?.platform, settings()?.wsl);
 
 // The terminal's Claude session: its foreground/own pid, else a child of its shell. "<pid>\t<json>".
 const SESSION_SCRIPT = 'try(){ f="$HOME/.claude/sessions/$1.json"; [ -f "$f" ] || return 1; printf "%s\\t" "$1"; tr -d "\\n" < "$f"; echo; exit 0; }; for p in "$@"; do [ -n "$p" ] && try "$p"; done; for p in "$@"; do [ -n "$p" ] || continue; for c in $(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$p" "\\$2 == p { print \\$1 }"); do try "$c"; done; done; exit 0';
@@ -138,14 +143,16 @@ export function startDetector(cx) {
   });
 }
 
+// With WSL, home() is the Windows one; the distro's comes from its shell, like another machine's.
 async function homeOf(s, on) {
-  if (!on) return home();
-  if (!s.homes.has(on)) {
+  if (!on && localKind() !== "wsl") return home();
+  const k = on ?? "";
+  if (!s.homes.has(k)) {
     const r = await exec("sh", ["-c", 'printf %s "$HOME"'], { on }).catch(() => null);
     if (r?.code !== 0 || !r.stdout) return null;
-    s.homes.set(on, r.stdout.trim());
+    s.homes.set(k, r.stdout.trim());
   }
-  return s.homes.get(on);
+  return s.homes.get(k);
 }
 
 async function roots(s, on, dirs) {
@@ -189,7 +196,7 @@ async function tick(s) {
   const addr = focusedTerminal(), k = addr ? live.get(addr) : null;
   if (!k) return;
   const kind = kindOf(k), on = machineOf(addr);
-  if (!kind || (kind === "codex" && on)) { publish(addr, null); return; }
+  if (!kind || (kind === "codex" && on) || (!on && localKind() === "windows")) { publish(addr, null); return; }
   let term = s.terms.get(addr);
   if (!term || term.kind !== kind) { term = { kind, files: new Map(), best: null, infoAt: 0, sessionAt: 0 }; s.terms.set(addr, term); }
   const now = Date.now();
@@ -229,7 +236,7 @@ async function tick(s) {
       bgDirs.push(term.scwd);
     }
   } else {
-    files = await codexRollouts(s, term, k, live);
+    files = await codexRollouts(s, term, k, live, H);
   }
   const bg = L.background(bgDirs, H);
   const edits = [];
@@ -261,28 +268,30 @@ async function tick(s) {
   publish(addr, { open: k.cwd ?? term.start, project: L.project(term.best, term.addRoots ?? [], bg, k.cwd ?? term.start) });
 }
 
+// Linux (and WSL): open files through /proc instead of lsof.
+const FDS_SCRIPT = 'for p in "$@"; do for l in /proc/"$p"/fd/*; do readlink "$l"; done; done 2>/dev/null; exit 0';
+// Linux without the sqlite3 program: Python's sqlite3 module, read-only.
+const SQLITE_PY = 'import sqlite3,json,sys\nc=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True); c.row_factory=sqlite3.Row\nprint(json.dumps([dict(r) for r in c.execute(sys.argv[2])]))';
+
 // Codex (this computer only): the terminal's thread and its spawned threads' rollouts, the way agents-plus
 // maps them (the shared app-server holds every live rollout open, so: the thread named like the terminal's
 // title, else the newest root thread in its folder when it is the only codex terminal there).
-async function codexRollouts(s, term, k, live) {
-  const ps = await exec("ps", ["-axo", "pid=,args="]).catch(() => null);
-  const pids = [];
-  for (const l of (ps?.stdout ?? "").split("\n")) {
-    const m = /^\s*(\d+)\s+(\S+)(.*)$/.exec(l);
-    if (m && /(^|\/)codex$/.test(m[2]) && !/^\/Applications\//.test(m[2])) pids.push(m[1]);
-  }
+async function codexRollouts(s, term, k, live, H) {
+  // Anything but Linux/WSL keeps the macOS tools (ps -axo, lsof).
+  const mac = localKind() !== "linux" && localKind() !== "wsl";
+  const ps = await exec("ps", [mac ? "-axo" : "-eo", "pid=,args="]).catch(() => null);
+  const pids = L.codexPids(ps?.stdout);
   if (!pids.length) return [];
-  const lo = await exec("lsof", ["-a", "-p", pids.join(","), "-Fn"]).catch(() => null);
-  const open = new Set();
-  for (const l of (lo?.stdout ?? "").split("\n")) {
-    const m = /^n.*\/rollout-[^/]*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/.exec(l);
-    if (m) open.add(m[1]);
-  }
+  const lo = mac ? await exec("lsof", ["-a", "-p", pids.join(","), "-Fn"]).catch(() => null)
+    : await exec("sh", ["-c", FDS_SCRIPT, "plus", ...pids]).catch(() => null);
+  const open = L.rolloutIds(lo?.stdout, mac);
   if (!open.size) return [];
   const ids = [...open].map((i) => `'${i}'`).join(",");
   const q = `with recursive tr(id) as (select id from threads where id in (${ids}) union select e.child_thread_id from thread_spawn_edges e join tr on e.parent_thread_id = tr.id)
     select t.id, t.name, t.cwd, t.created_at_ms as created, t.rollout_path as path, e.parent_thread_id as parent from threads t join tr on t.id = tr.id left join thread_spawn_edges e on e.child_thread_id = t.id`;
-  const r = await exec("sqlite3", ["-readonly", "-json", `${home()}/.codex/state_5.sqlite`, q]).catch(() => null);
+  const db = `${mac ? home() : H}/.codex/state_5.sqlite`;
+  let r = await exec("sqlite3", ["-readonly", "-json", db, q]).catch(() => null);
+  if (!mac && r?.code !== 0) r = await exec("python3", ["-c", SQLITE_PY, db, q]).catch(() => null);
   let rows = [];
   try { rows = JSON.parse(r?.stdout || "[]"); } catch { return []; }
   const tops = rows.filter((x) => !x.parent && open.has(x.id));
